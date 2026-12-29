@@ -2,7 +2,7 @@
 
 Tercih edilen yol proje kökünden `bash scripts/live-check.sh` komutudur. Yönetici izni istemez. Çevrimdışı derlemede kaynak ağacı salt okunur, çalışma alanı geçici ve yazılabilir çıktılar yalnızca yeni bir dizindedir. QEMU TCG iki çekirdek ve 1 GiB RAM kullanır. Sanal DVD dışında disk bağlanmaz. BIOS ve UEFI testlerinde ekran görüntüleri ve seri günlük kaydedilir.
 
-Gereksinimler Linux x86_64, Bubblewrap, Bash, GNU Make, mawk, Clang, ld.lld, llvm-nm, musl-gcc, CPIO, GRUB i386-pc ve x86_64-efi modülleri, grub-mkrescue, mtools, xorriso, Python 3, QEMU x86, SeaBIOS ve OVMF 4M. Betik Debian/Ubuntu dizin düzenini kullanır. İsteğe bağlı `REAOS_TOOLCHAIN` salt okunur bir dizindir. Bu durumda LLVM 21, musl başlıkları, statik kitaplık, QEMU, SeaBIOS, OVMF ve xorriso bu dizinin usr altından okunur.
+Gereksinimler Linux x86_64, Bubblewrap, Bash, GNU Make, mawk, Clang, ld.lld, llvm-nm, musl-gcc, CPIO, GRUB i386-pc ve x86_64-efi modülleri, grub-mkrescue, mtools, xorriso, Python 3, Pillow (FreeType ve JPEG desteği), DejaVu Sans (fonts-dejavu-core), QEMU x86, SeaBIOS ve OVMF 4M. Betik Debian/Ubuntu dizin düzenini kullanır. İsteğe bağlı `REAOS_TOOLCHAIN` salt okunur bir dizindir. Bu durumda LLVM 21, musl başlıkları, statik kitaplık, QEMU, SeaBIOS, OVMF ve xorriso bu dizinin usr altından okunur.
 
 Yalnızca ayrı bir derleme ortamında `make ARCH=x86_64 live` ile aynı çekirdeği ve programları paketleyebilirsiniz. Bu hedef dağıtım paketleri indirmez. `build/REaOS.iso` ve `build/reaos.elf` üretir. Klasik `iso` ve `test` hedefleri farklı, kapsamlı ve ağ gerektiren laboratuvar işlemleridir.
 
@@ -69,7 +69,7 @@ Other targets:
     make ARCH=x86_64 initramfs     # build/initramfs.cpio (test userland)
     make ARCH=x86_64 iso           # reaos.iso: GRUB + kernel + initramfs
     make help                      # the list of targets
-    make kernelrelease             # the release, e.g. 0.0.1
+    make kernelrelease             # the release, e.g. 0.0.2
     make clean
 
 The kernel is a multiboot2 ELF. On x86_64 it is loaded by GRUB's `multiboot2`
