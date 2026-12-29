@@ -160,7 +160,7 @@ def run(iso, firmware):
             keys("cat /root/Not.txt\n")
             terminal = capture("terminal")
             # Text must extend below the input. An empty terminal cannot pass.
-            x0, y0 = (w-630)//2, (bar-370)//2
+            x0, y0 = (w-min(720, w-32))//2, (bar-370)//2
             output = b"".join(terminal[((y0+row)*w+x0+12)*3:((y0+row)*w+x0+610)*3]
                               for row in range(125, 210))
             assert output.count(bytes.fromhex("e1eeff")) > 130, "missing shell output"
@@ -168,6 +168,7 @@ def run(iso, firmware):
             click(48, h-26)
             expect("desktop: menu")
             capture("launcher")
+            click(147, bar-326)
             keys("hes\n")
             expect("desktop: open Hesap Makinesi")
             keys("17+25\n")

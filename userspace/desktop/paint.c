@@ -146,7 +146,7 @@ void shadow(Box b)
         if (y<0 || y>=height) continue;
         int dy=max(0,max(-j,j-b.h+1));
         for (int i=-10; i<b.w+10; i++) {
-            if (dy==0 && i==0) i=b.w;
+            if (dy==0 && j<b.h-4 && i==0) i=b.w;
             int x=b.x+i;
             if (x<0 || x>=width) continue;
             int dx=max(0,max(-i,i-b.w+1));

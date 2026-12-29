@@ -41,7 +41,7 @@ void term_start(void)
         close(in[0]); close(in[1]); close(out[0]); close(out[1]);
         signal(SIGPIPE,SIG_DFL);
         chdir("/");
-        execl("/bin/sh","sh",(char *)NULL);
+        execl("/bin/sh","sh","--desktop",(char *)NULL);
         _exit(127);
     }
     close(in[0]); close(out[1]);
@@ -90,7 +90,6 @@ void term_command(const char *s)
         toast("Komut iletilemedi");
         return;
     }
-    append(buf,n);
     if (*s) snprintf(previous,sizeof previous,"%s",s);
     length=0;
     command[0]=0;

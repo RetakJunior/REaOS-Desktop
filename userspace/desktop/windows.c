@@ -65,7 +65,7 @@ static void focus(int id)
 
 static Box initial(int id)
 {
-    int w=min(width-32, (int[]){640,630,540,320,478,484}[id]);
+    int w=min(width-32, (int[]){640,720,540,320,478,484}[id]);
     int h=min(height-BAR-24, (int[]){415,370,366,414,330,338}[id]);
     int offset=(id%3-1)*min(width/10,105);
     int x=clamp((width-w)/2+offset,16,width-w-16);
@@ -252,6 +252,7 @@ static void launcher(void)
     text(b.x+213,b.y+22,SMALL,MINT,"Uygulamalar");
     Box input={b.x+14,b.y+54,b.w-28,33};
     roundbox(input,7,0x233B59,255);
+    hit(input,SEARCH,0);
     text(input.x+12,input.y+8,NORMAL,search[0]?WHITE:0xBAD1E8,
          search[0]?search:"Uygulama ara...");
     int row=0;
@@ -363,6 +364,7 @@ static void click(Hit item)
     int id=item.app, a=item.arg;
     if (id>=0 && !windows[id].open) return;
     if (id>=0) focus(id);
+    if (item.action==SEARCH) return;
     if (item.action!=START && item.action!=CALENDAR) popup=NONE;
     selected=-1;
     switch (item.action) {
