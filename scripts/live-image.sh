@@ -9,7 +9,11 @@ root="$stage/root"
 iso="$stage/cd"
 mkdir -p "$root"/{bin,dev,etc,proc,sys,tmp,mnt,root,run} "$iso/boot/grub"
 chmod 1777 "$root/tmp"
-for cmd in init sh uname desktop test_mmapshared test_compatfs; do
+cp branding/Baslangic.txt "$root/root/"
+python3 scripts/desktop-assets.py "$root/usr/share/reaos"
+cp /usr/share/doc/fonts-dejavu-core/copyright "$iso/FONT-NOTICE"
+"${LIVE_CC:-musl-gcc}" -static -O2 -s -Wall -Wextra userspace/desktop.c userspace/desktop/*.c -o "$root/bin/desktop"
+for cmd in init sh uname test_mmapshared test_compatfs; do
     "${LIVE_CC:-musl-gcc}" -static -Os -s -Wall "userspace/$cmd.c" -o "$root/bin/$cmd"
 done
 touch "$root/etc/reaos-live"

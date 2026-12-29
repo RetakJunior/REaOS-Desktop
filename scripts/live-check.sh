@@ -24,12 +24,13 @@ fi
 for dir in OVMF qemu seabios; do
     testvm+=(--ro-bind "$share/$dir" "/usr/share/$dir")
 done
-for src in arch drivers include kernel scripts userspace vdso defconfig tinyconfig Makefile Kconfig LICENSE NOTICE; do
+sources=(arch branding drivers include kernel scripts userspace vdso defconfig tinyconfig Makefile Kconfig LICENSE NOTICE)
+for src in "${sources[@]}"; do
     [[ ! -L "$src" ]] || exit 1
     compile+=(--ro-bind "$PWD/$src" "/source/$src")
 done
 rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-if ! git diff --quiet HEAD -- 2>/dev/null; then rev+=+; fi
+if ! git diff --quiet HEAD -- "${sources[@]}" 2>/dev/null; then rev+=+; fi
 bwrap "${common[@]}" "${compile[@]}" --bind "$result" /artifacts --setenv REAOS_GITREV "$rev" \
     bash -ec 'cp -a /source/. .; make -s -j2 ARCH=x86_64 live
               cp build/{REaOS.iso,reaos.elf,SHA256SUMS} /artifacts/'

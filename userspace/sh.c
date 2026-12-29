@@ -154,11 +154,18 @@ static void run_pipeline(char *line) {
 int main(void) {
     println("\nREaOS shell (v2.1) — type 'help'");
     if (!getcwd(cwd_buf, sizeof(cwd_buf))) strncpy(cwd_buf, "/", 2);
+    int console = isatty(0);
     while (1) {
         char prompt[PATH_MAX + 16]; snprintf(prompt, sizeof(prompt), "%s $ ", cwd_buf);
         ioctl(0, TIOCSPROMPT, prompt); print(prompt);
         memset(input_buf, 0, sizeof(input_buf));
-        int n = read(0, input_buf, sizeof(input_buf) - 1);
+        int n = 0;
+        if (console) n = read(0, input_buf, sizeof(input_buf) - 1);
+        else {
+            /* A pipe may hold more than one command from the desktop. */
+            while (n < INPUT_MAX-1 && read(0, input_buf+n, 1) == 1)
+                if (input_buf[n++] == '\n') break;
+        }
         if (n <= 0) return 0;
         input_buf[n] = '\0';
         char *line = input_buf;

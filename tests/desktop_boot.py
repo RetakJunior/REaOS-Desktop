@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -25,48 +26,205 @@ def run(iso, firmware):
 
     with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE,
                           stdout=subprocess.DEVNULL, text=True) as vm:
-        def expect(marker, seconds=15):
+        offset = 0
+
+        def expect(marker, seconds=12):
+            nonlocal offset
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 text = serial.read_text(errors="replace") if serial.exists() else ""
-                if (marker == "REaOS desktop 0" and "REaOS shell" in text) or vm.poll() is not None or "PANIC" in text or "FAIL " in text:
+                if vm.poll() is not None or "PANIC" in text or "FAIL " in text:
                     raise RuntimeError(text[-600:])
-                if marker in text:
-                    return
-                time.sleep(.1)
+                match = text.find(marker, offset)
+                if match >= 0:
+                    offset = match + len(marker)
+                    return text
+                time.sleep(.08)
             raise TimeoutError(f"{marker}: {text[-600:]}")
 
         def monitor(line):
             vm.stdin.write(line+"\n")
             vm.stdin.flush()
 
+        def press(key, delay=.13):
+            monitor("sendkey "+key+" 30")
+            time.sleep(delay)
+
         def keys(line):
             for char in line:
-                key = {" ": "spc", "/": "slash", "-": "minus", "_": "shift-minus", "\n": "ret"}.get(char, char)
-                monitor("sendkey "+key+" 25")
-                time.sleep(.07)
+                named = {" ": "spc", "/": "slash", "-": "minus", "_": "shift-minus",
+                         "\n": "ret", ".": "dot", "+": "shift-equal"}
+                press(named.get(char, "shift-"+char.lower() if char.isupper() else char), .085)
+
+        def move(x, y):
+            nonlocal px, py
+            # Small deltas avoid saturating a PS/2 packet.
+            while (px, py) != (x, y):
+                dx = max(-90, min(90, x-px))
+                dy = max(-90, min(90, y-py))
+                monitor(f"mouse_move {dx} {dy}")
+                px += dx
+                py += dy
+                time.sleep(.045)
+            time.sleep(.12)
+
+        def click(x, y, twice=False, button=1):
+            move(x, y)
+            for _ in range(1+twice):
+                monitor(f"mouse_button {button}")
+                time.sleep(.06)
+                monitor("mouse_button 0")
+                time.sleep(.095)
+
+        def drag(x, y, dx, dy):
+            move(x, y)
+            monitor("mouse_button 1")
+            time.sleep(.12)
+            move(x+dx, y+dy)
+            monitor("mouse_button 0")
+            time.sleep(.17)
+
+        def capture(name):
+            time.sleep(.35)
+            monitor(f"screendump {name}.ppm")
+            time.sleep(.16)
+            with (folder / f"{name}.ppm").open("rb") as ppm:
+                assert ppm.readline() == b"P6\n"
+                assert ppm.readline().split() == [str(w).encode(), str(h).encode()]
+                assert ppm.readline() == b"255\n"
+                data = ppm.read()
+                assert len(data) == w*h*3
+                return data
 
         try:
-            expect("REaOS desktop 0", 50)
-            monitor("screendump desktop.ppm")
-            time.sleep(.35)
-            for page in ("2", "3"):
-                keys(page)
-                expect("REaOS desktop "+page)
-                monitor("screendump page"+page+".ppm")
-                time.sleep(.25)
-            keys("1")
+            ready = expect("REaOS desktop ready", 50)
+            mode = re.search(r"ready (\d+)x(\d+)x(\d+) mouse=1", ready)
+            assert mode, ready[-350:]
+            w, h, depth = map(int, mode.groups())
+            print(f"{firmware} {w}x{h}x{depth}", flush=True)
+            px, py = w//2, h//2
+            bar = h-54
+            desktop = capture("desktop")
+            assert len(set(desktop[::301])) > 110, "wallpaper missing"
+            click(60, 48, twice=True)
+            expect("desktop: open Dosyalar")
+            x = max(16, (w-640)//2-min(w//10,105))
+            y = max(12, (bar-415)//2-28)
+            click(x+570, y+64)
+            expect("desktop: mkdir ok")
+            capture("files")
+            click(x+220, y+170, twice=True)
+            expect("desktop: open Not Defteri")
+            expect("desktop: preview")
+            capture("welcome")
+            press("alt-f4")
+            expect("desktop: close Not Defteri")
+            drag(x+150, y+20, 40, 22)
+            expect("desktop: move Dosyalar")
+            x, y = x+40, y+22
+            drag(x+632, y+407, 24, 20)
+            expect("desktop: resize Dosyalar")
+            click(x+664-62, y+20)
+            expect("desktop: maximize Dosyalar")
+            click(w-62, 20)
+            expect("desktop: restore Dosyalar")
+            click(x+664-100, y+20)
+            expect("desktop: minimize Dosyalar")
+            click(166, h-30)
+            expect("desktop: open Dosyalar")
+            press("ctrl-n")
+            expect("desktop: open Not Defteri")
+            keys("reaos live\n")
+            press("ctrl-s")
+            expect("desktop: saved 11 bytes")
+            press("ctrl-w")
+            expect("desktop: close Not Defteri")
+            press("ctrl-n")
+            expect("desktop: text 11 bytes")
+            expect("desktop: open Not Defteri")
+            nx = min(w-540-16, (w-540)//2+min(w//10, 105))
+            ny = min(bar-366-12, (bar-366)//2+28)
+            click(nx+362, ny+64)
+            keys("ikinci\n")
+            expect("desktop: new note")
+            keys("test\n")
+            press("ctrl-s")
+            expect("desktop: saved 5 bytes")
+            press("ctrl-w")
+            expect("desktop: close Not Defteri")
+            # Launch the image's native uname through its file association.
+            click(x+58, y+176)
+            click(x+240, y+304, twice=True)
+            expect("desktop: open Terminal")
+            time.sleep(.5)
+            keys("cat /root/Not.txt\n")
+            terminal = capture("terminal")
+            # Text must extend below the input. An empty terminal cannot pass.
+            x0, y0 = (w-630)//2, (bar-370)//2
+            output = b"".join(terminal[((y0+row)*w+x0+12)*3:((y0+row)*w+x0+610)*3]
+                              for row in range(125, 210))
+            assert output.count(bytes.fromhex("e1eeff")) > 130, "missing shell output"
+            press("ctrl-d")
+            click(48, h-26)
+            expect("desktop: menu")
+            capture("launcher")
+            keys("hes\n")
+            expect("desktop: open Hesap Makinesi")
+            keys("17+25\n")
+            capture("calculator")
+            press("ctrl-w")
+            expect("desktop: close Hesap Makinesi")
+            click(w-230, 70, button=2)
+            click(w-170, 174)
+            expect("desktop: open Ayarlar")
+            ax, ay = (w-478)//2, (bar-330)//2
+            click(ax+212, ay+105)
+            dark = capture("settings")
+            assert dark[:3] == bytes.fromhex("10213c")
+            click(ax+80, ay+105)
+            click(ax+286, ay+239)
+            expect("desktop: keymap tr")
+            click(ax+395, ay+239)
+            expect("desktop: keymap us")
+            press("ctrl-w")
+            expect("desktop: close Ayarlar")
+            keys("6")
+            expect("desktop: open Sistem")
+            capture("system")
+            sx = min(w-484-16, (w-484)//2+min(w//10, 105))
+            sy = max(12, min(bar-338-12, (bar-338)//2+28))
+            click(sx+393, sy+95)
+            expect("desktop: processes")
+            capture("processes")
+            press("f12")
             expect("REaOS shell", 50)
+            expect("/ $ ")
             keys("uname -a\n")
-            expect("REaOS 0.0.1")
+            expect("REaOS 0.0.2")
+            expect("/ $ ")
+            keys("cat /root/Not.txt\n")
+            expect("cat /root/Not.txt\nreaos live\n")
+            expect("/ $ ")
+            keys("cat /root/ikinci.txt\n")
+            expect("cat /root/ikinci.txt\ntest\n")
+            expect("/ $ ")
             keys("cat /etc/os-release\n")
             expect('NAME="REaOS"')
+            expect("/ $ ")
             keys("test_mmapshared\n")
             expect("\nOK\n")
+            expect("/ $ ")
             keys("test_compatfs /tmp\n")
             expect("test_compatfs /tmp\nOK\n")
-            monitor("screendump console.ppm")
-            time.sleep(.4)
+            expect("/ $ ")
+            capture("console")
+            keys("desktop\n")
+            expect("REaOS desktop ready")
+            px, py = w//2, h//2
+            click(w-65, h-28)
+            cal = capture("calendar")
+            at = ((h-54-290)*w+w-282)*3
+            assert cal[at:at+3] == bytes.fromhex("10213c")
             monitor("quit")
             if vm.wait(timeout=5):
                 raise RuntimeError("QEMU exit")

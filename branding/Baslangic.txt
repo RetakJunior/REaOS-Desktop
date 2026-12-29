@@ -1,0 +1,11 @@
+REaOS'a hoş geldin!
+
+Soldaki bir simgeye çift tıkla veya alttaki çiçeğe bas.
+F1 menüyü açar. Tab pencereler arasında geçiş yapar.
+Ctrl+E Dosyalar, Ctrl+T Terminal, Ctrl+N Not Defteri.
+Ctrl+D masaüstünü gösterir. Alt+F4 pencereyi kapatır.
+F12 ile konsola dönebilirsin.
+
+Not Defteri'nde Ctrl+S, /root/Not.txt dosyasını kaydeder.
+Canlı oturum RAM'de çalışır. Sanal makineyi kapattığında
+dosyalar ve ayarlar sıfırlanır.
