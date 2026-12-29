@@ -1,0 +1,562 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/sync.h>
+#include <kernel/pci.h>
+#include <kernel/kout.h>
+#include <kernel/block.h>
+#include <kernel/scsi.h>
+#include <kernel/mm/vm.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/lib/string.h>
+#include <kernel/kprintf.h>
+#include <kernel/hwdiag.h>
+#include <asm/mmu.h>
+#include <kernel/init.h>
+#include <kernel/irq.h>
+#include <kernel/proc.h>
+#include <kernel/time.h>
+#include <kernel/errno.h>
+#include <asm/arch.h>
+
+/*
+ * Minimal AHCI (SATA) block driver — polling, one SATA disk. Registers as a
+ * block_device_t ("sata0") so GPT + ext4 sit on top unchanged. This is the
+ * bridge to persistent storage on real PCs (the SSD behind an i5's SATA port);
+ * QEMU's ich9-ahci exercises the same code path.
+ *
+ * DMA goes through a physically-contiguous bounce buffer, so callers' buffers
+ * need not be contiguous or DMA-aligned.
+ */
+
+#define GHC_AE   (1u << 31)
+#define PxCMD_ST  (1u << 0)
+#define PxCMD_FRE (1u << 4)
+#define PxCMD_FR  (1u << 14)
+#define PxCMD_CR  (1u << 15)
+
+#define ATA_IDENTIFY   0xEC
+#define ATA_READ_DMA   0x25   /* READ DMA EXT  (48-bit LBA) */
+#define ATA_WRITE_DMA  0x35   /* WRITE DMA EXT */
+#define ATA_FLUSH_EXT  0xEA   /* FLUSH CACHE EXT */
+#define ATA_SMART      0xB0   /* ATA8-ACS SMART, sub-command in FEATURE */
+#define SMART_READ_DATA 0xD0
+#define SMART_STATUS    0xDA
+#define SMART_LBA       0xC24F00ull   /* LBA mid 0x4F, high 0xC2: the SMART key */
+
+/* PxSERR.DIAG bits that mean a damaged frame on the SATA link (AHCI 1.3.1, 3.3.12):
+ * B 10b to 8b decode, D disparity, C CRC, H handshake. */
+#define SERR_LINK_BAD  ((1u << 19) | (1u << 20) | (1u << 21) | (1u << 22))
+
+#define AHCI_POLL_MAX 10000000UL
+/* How long a command may take before it counts as lost: Linux sd's 30 s
+ * (SD_TIMEOUT). 10 s timed out a read on a host running three emulated
+ * machines, and the error reached systemd as a page of zeros. */
+#define AHCI_CMD_TIMEOUT_NS 30000000000ULL
+#define BOUNCE_ORDER  5       /* 128 KB = 256 sectors per transfer */
+#define BOUNCE_BYTES  (1u << (12 + BOUNCE_ORDER))
+
+typedef struct {
+	volatile uint32_t *abar;   /* HBA MMIO (ioremap'd) */
+	int       port;
+	uint64_t  clb_phys;        /* command list (1 KB) */
+	uint64_t  fb_phys;         /* received FIS (256 B) */
+	uint64_t  ctab_phys;       /* command table */
+	uint8_t  *ctab;            /* command table (virt) */
+	uint64_t  bounce_phys;
+	uint8_t  *bounce;
+
+	/* /proc/hwdiag. The driver does not retry itself: a timeout comes back as
+	 * -ETIMEDOUT and kernel/block.c resets the port (ahci_recover) and sends
+	 * the command again; a device error is final. Each is counted here. */
+	uint64_t  n_err;           /* task file error */
+	uint64_t  n_timeout;       /* command did not complete */
+	uint64_t  n_busy;          /* device stayed busy before issue */
+	uint64_t  n_reset;         /* COMRESETs after a timeout */
+	uint64_t  n_serr;          /* commands that found link errors in PxSERR */
+	uint32_t  serr_bits;       /* every PxSERR bit seen since boot */
+	int       smart_ok;        /* IDENTIFY: SMART supported and enabled */
+	char      model[41];
+	uint16_t  id[256];         /* IDENTIFY DEVICE as read at probe */
+	int       id_ok;
+
+	/* Completion by interrupt: the issuer sleeps on wq and the MSI handler
+	 * wakes it. msi < 0: no MSI, every command is polled as before. */
+	int          msi;
+	spinlock_t   wlock;
+	wait_queue_t wq;
+	uint64_t     n_irq, n_sleep;
+} ahci_t;
+
+static int irq_was_on(void);
+
+static ahci_t g_ahci;
+
+static volatile uint32_t *port_reg(ahci_t *a)
+{
+	return (volatile uint32_t *)((uint8_t *)a->abar + 0x100 + a->port * 0x80);
+}
+
+/* After a task file error or a command that never finished the port stops
+ * taking commands: its slot stays busy until software restarts the command
+ * engine (AHCI 1.3.1, 6.2.2.1). Clear ST, wait for CR to drop (it may take
+ * up to 500 ms), clear the error bits, start again. A device still BSY or
+ * DRQ after that would need a COMRESET; it is reported, not done here. */
+static void ahci_port_recover(ahci_t *a)
+{
+	volatile uint32_t *p = port_reg(a);
+	p[0x18 / 4] &= ~PxCMD_ST;
+	uint64_t g = 0;
+	while ((p[0x18 / 4] & PxCMD_CR) && ++g < AHCI_POLL_MAX / 20) ;
+	p[0x30 / 4] = (uint32_t)-1;   /* PxSERR */
+	p[0x10 / 4] = (uint32_t)-1;   /* PxIS */
+	if (p[0x20 / 4] & 0x88)
+		kprintf(KERN_ERR "ahci: device still busy after an error (PxTFD %x)\n", p[0x20 / 4]);
+	p[0x18 / 4] |= PxCMD_ST;
+}
+
+/* Issue one ATA command on slot 0 and wait for completion. write picks the
+ * PRDT direction; prd_count sectors move through the bounce (data already in
+ * it for a write). The registers go as tf gives them. */
+static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int write)
+{
+	volatile uint32_t *p = port_reg(a);
+	uint64_t lba = tf->lba;
+
+	p[0x10 / 4] = (uint32_t)-1;   /* PxIS: clear */
+	uint32_t serr = p[0x30 / 4];
+	if (serr) {
+		a->serr_bits |= serr;
+		if (serr & SERR_LINK_BAD) a->n_serr++;
+	}
+	p[0x30 / 4] = (uint32_t)-1;   /* PxSERR: clear */
+
+	/* command header[0] */
+	uint32_t *hdr = (uint32_t *)PHYS_TO_VIRT(a->clb_phys);
+	hdr[0] = (5) | (write ? (1u << 6) : 0) | ((count ? 1u : 0u) << 16);   /* CFL=5 dwords, W, PRDTL */
+	hdr[1] = 0;                                            /* PRDByteCount */
+	hdr[2] = (uint32_t)a->ctab_phys;
+	hdr[3] = (uint32_t)(a->ctab_phys >> 32);
+
+	memset(a->ctab, 0, 128 + 16);
+	uint8_t *fis = a->ctab;                /* command FIS (H2D) */
+	fis[0] = 0x27;                         /* FIS type: register H2D */
+	fis[1] = 0x80;                         /* C=1 (command) */
+	fis[2] = tf->command;
+	fis[3] = tf->feature & 0xFF;
+	fis[4] = lba & 0xFF;
+	fis[5] = (lba >> 8) & 0xFF;
+	fis[6] = (lba >> 16) & 0xFF;
+	fis[7] = tf->device;                   /* 0x40: LBA mode */
+	fis[8] = (lba >> 24) & 0xFF;
+	fis[9] = (lba >> 32) & 0xFF;
+	fis[10] = (lba >> 40) & 0xFF;
+	fis[11] = tf->feature >> 8;
+	fis[12] = tf->count & 0xFF;
+	fis[13] = (tf->count >> 8) & 0xFF;
+
+	/* PRDT entry at ctab + 0x80 */
+	uint32_t *prdt = (uint32_t *)(a->ctab + 0x80);
+	prdt[0] = (uint32_t)a->bounce_phys;
+	prdt[1] = (uint32_t)(a->bounce_phys >> 32);
+	prdt[2] = 0;
+	if (count) prdt[3] = (count * 512u) - 1;   /* byte count - 1 */
+
+	/* wait until not busy, then issue slot 0. The bounds are in register reads,
+	 * about a microsecond each on real hardware, so roughly ten seconds. */
+	uint64_t g = 0;
+	while (p[0x20 / 4] & 0x88) {                       /* PxTFD BSY|DRQ */
+		if (++g > AHCI_POLL_MAX) { a->n_busy++; kprintf(KERN_ERR "ahci: busy lba=%lu\n", (unsigned long)lba); return -ETIMEDOUT; }
+	}
+	p[0x10 / 4] = p[0x10 / 4];              /* PxIS is write-1-to-clear: drop stale errors */
+	p[0x38 / 4] = 1;                        /* PxCI: slot 0 */
+
+	/* Completion. A cached read is back in microseconds, so a short spin
+	 * first; then, with the interrupt, the issuer sleeps and the CPU is free.
+	 * It spun the whole time with interrupts off: dpkg on Casper spent 94% of
+	 * its samples in this loop, the other CPUs waited on the lock, and a ^C
+	 * was not taken until the disk was done (12-19). */
+	g = 0;
+	int sleepy = a->msi >= 0 && sched_running_now() && irq_was_on();
+	uint64_t end = sleepy ? mono_ns() + AHCI_CMD_TIMEOUT_NS : 0;
+	while (p[0x38 / 4] & 1) {
+		if (p[0x10 / 4] & (1u << 30)) { a->n_err++; ahci_port_recover(a); return -1; }   /* PxIS TFES: task file error */
+		if (sleepy && ++g > 2000) {
+			uint64_t f = spin_lock_irq(&a->wlock);
+			if (!(p[0x38 / 4] & 1)) { spin_unlock_irq(&a->wlock, f); break; }
+			a->n_sleep++;
+			/* 2 ms at most: a lost interrupt costs no more than that */
+			sleep_on_locked_until_ns(&a->wq, &a->wlock, f, mono_ns() + 2000000ULL);
+			if (mono_ns() > end) {
+				a->n_timeout++;
+				kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
+				ahci_port_recover(a);
+				return -ETIMEDOUT;
+			}
+			continue;
+		}
+		if (!sleepy && ++g > AHCI_POLL_MAX) {
+			a->n_timeout++;
+			kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
+			ahci_port_recover(a);
+			return -ETIMEDOUT;
+		}
+	}
+	if (p[0x20 / 4] & 0x01) { a->n_err++; return -1; }      /* PxTFD ERR */
+	return 0;
+}
+
+static int ahci_cmd_f(ahci_t *a, uint8_t cmd, uint8_t feature, uint8_t devbits,
+                      uint64_t lba, uint32_t count, int write)
+{
+	ata_taskfile_t tf = { .command = cmd, .feature = feature, .device = devbits,
+	                      .lba = lba, .count = (uint16_t)count };
+	return ahci_cmd_raw(a, &tf, count, write);
+}
+
+static int ahci_cmd(ahci_t *a, uint8_t cmd, uint64_t lba, uint32_t count, int write)
+{
+	return ahci_cmd_f(a, cmd, 0, 0x40, lba, count, write);
+}
+
+/* One command slot and one bounce buffer: only one transfer at a time. A
+ * mutex, as the issuer may sleep for its completion; the block layer calls in
+ * process context (each device behind its own dev->lock mutex). */
+static mutex_t ahci_lock = MUTEX_INIT;
+
+/* interrupts were on where the command was issued: sleeping is allowed */
+static int irq_was_on(void)
+{
+	uint64_t f = irq_save();
+	irq_restore(f);
+	return (f & 0x200) != 0;   /* RFLAGS.IF */
+}
+
+static int ahci_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
+{
+	ahci_t *a = dev->priv;
+	uint8_t *out = buf;
+	while (count) {
+		uint32_t n = count > (BOUNCE_BYTES / 512) ? (BOUNCE_BYTES / 512) : (uint32_t)count;
+		mutex_lock(&ahci_lock);
+		int rc = ahci_cmd(a, ATA_READ_DMA, lba, n, 0);
+		if (rc == 0) memcpy(out, a->bounce, n * 512u);
+		mutex_unlock(&ahci_lock);
+		if (rc != 0) return rc == -ETIMEDOUT ? rc : -EIO;
+		out += n * 512u; lba += n; count -= n;
+	}
+	return 0;
+}
+
+static int ahci_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
+{
+	ahci_t *a = dev->priv;
+	const uint8_t *in = buf;
+	while (count) {
+		uint32_t n = count > (BOUNCE_BYTES / 512) ? (BOUNCE_BYTES / 512) : (uint32_t)count;
+		mutex_lock(&ahci_lock);
+		memcpy(a->bounce, in, n * 512u);
+		int rc = ahci_cmd(a, ATA_WRITE_DMA, lba, n, 1);
+		mutex_unlock(&ahci_lock);
+		if (rc != 0) return rc == -ETIMEDOUT ? rc : -EIO;
+		in += n * 512u; lba += n; count -= n;
+	}
+	return 0;
+}
+
+static int ahci_flush(block_device_t *dev)
+{
+	ahci_t *a = dev->priv;
+	mutex_lock(&ahci_lock);
+	int rc = ahci_cmd(a, ATA_FLUSH_EXT, 0, 0, 0);
+	mutex_unlock(&ahci_lock);
+	return rc;
+}
+
+/* After a timeout (block.c calls it before sending the command again), as
+ * libata EH's hard reset: the command engine stopped, a COMRESET on the link
+ * (PxSCTL.DET 1 for at least 1 ms, then 0), the link back up (PxSSTS.DET 3)
+ * and the device no longer busy, then the engine started again. */
+static void ahci_wait_ns(uint64_t ns)
+{
+	uint64_t end = mono_ns() + ns;
+	while (mono_ns() < end) cpu_relax();
+}
+
+static int ahci_recover(block_device_t *dev)
+{
+	ahci_t *a = dev->priv;
+	volatile uint32_t *p = port_reg(a);
+	mutex_lock(&ahci_lock);
+	a->n_reset++;
+	p[0x18 / 4] &= ~PxCMD_ST;
+	uint64_t end = mono_ns() + 500000000ULL;                 /* CR drops within 500 ms (AHCI 10.1.2) */
+	while ((p[0x18 / 4] & PxCMD_CR) && mono_ns() < end) cpu_relax();
+	p[0x2C / 4] = (p[0x2C / 4] & ~0xFu) | 1;                 /* PxSCTL.DET 1: COMRESET */
+	ahci_wait_ns(2000000ULL);
+	p[0x2C / 4] &= ~0xFu;
+	end = mono_ns() + 1000000000ULL;
+	while ((p[0x28 / 4] & 0xF) != 3 && mono_ns() < end) cpu_relax();   /* PxSSTS.DET 3: link up */
+	p[0x30 / 4] = (uint32_t)-1;                              /* PxSERR */
+	end = mono_ns() + 10000000000ULL;                        /* the device's own reset */
+	while ((p[0x20 / 4] & 0x88) && mono_ns() < end) cpu_relax();
+	p[0x10 / 4] = (uint32_t)-1;                              /* PxIS */
+	int ok = (p[0x28 / 4] & 0xF) == 3 && !(p[0x20 / 4] & 0x88);
+	p[0x18 / 4] |= PxCMD_ST;
+	mutex_unlock(&ahci_lock);
+	kprintf(ok ? KERN_WARN "ahci: %s link reset, device ready\n"
+	           : KERN_ERR "ahci: %s link reset, device not ready (PxTFD %x)\n", dev->name, p[0x20 / 4]);
+	return ok ? 0 : -EIO;
+}
+
+static block_device_t g_dev;
+
+/* One ATA command for the SCSI translator (SG_IO, ATA PASS-THROUGH). The
+ * registers the device answered with come from the received FIS area: a
+ * register FIS (34h) ends a non-data command, a PIO setup FIS (5Fh) carries
+ * the ending status of a PIO data-in one. Both are cleared first, so what is
+ * read is this command's. */
+static int ahci_sat_exec(void *priv, ata_taskfile_t *tf, int prot, void *buf, uint32_t nsect)
+{
+	ahci_t *a = priv;
+	if (nsect * 512u > BOUNCE_BYTES || (prot != ATA_PROT_NODATA && !nsect)) return -1;
+	uint8_t *fb = (uint8_t *)PHYS_TO_VIRT(a->fb_phys);
+	mutex_lock(&ahci_lock);
+	memset(fb + 0x20, 0, 0x34);                      /* PIO setup (0x20) and register (0x40) FIS */
+	uint64_t keep_err = a->n_err;                    /* a refused command is not a media error */
+	int rc = ahci_cmd_raw(a, tf, prot == ATA_PROT_NODATA ? 0 : nsect, 0);
+	a->n_err = keep_err;
+	const uint8_t *r = fb[0x40] == 0x34 ? fb + 0x40 : fb[0x20] == 0x5F ? fb + 0x20 : NULL;
+	if (r) {
+		tf->status = r == fb + 0x20 ? r[15] : r[2];   /* PIO setup: E_Status */
+		tf->error  = r[3];
+		tf->lba    = (uint64_t)r[4] | ((uint64_t)r[5] << 8) | ((uint64_t)r[6] << 16) |
+		             ((uint64_t)r[8] << 24) | ((uint64_t)r[9] << 32) | ((uint64_t)r[10] << 40);
+		tf->device = r[7];
+		tf->count  = (uint16_t)(r[12] | (r[13] << 8));
+	} else {
+		uint32_t tfd = port_reg(a)[0x20 / 4];     /* PxTFD: status, error */
+		tf->status = (uint8_t)tfd;
+		tf->error  = (uint8_t)(tfd >> 8);
+	}
+	if (rc == 0 && prot != ATA_PROT_NODATA) memcpy(buf, a->bounce, nsect * 512u);
+	mutex_unlock(&ahci_lock);
+	return rc;
+}
+
+static ata_port_ops_t ahci_sat_ops = { .exec = ahci_sat_exec, .priv = &g_ahci };
+
+static int ahci_scsi(block_device_t *dev, scsi_req_t *rq)
+{
+	return ata_sat_command(dev, &ahci_sat_ops, rq);
+}
+
+/* SMART attribute ids reported raw (the 6-byte raw field, low 32 bits). The
+ * numbering is the de facto vendor convention, not part of ATA8-ACS. */
+static const struct { uint8_t id; const char *key; } smart_keys[] = {
+	{ 5,   "realloc" },        { 9,   "power_on_h" },   { 187, "reported_unc" },
+	{ 188, "cmd_timeout" },    { 194, "temp_c" },       { 196, "realloc_events" },
+	{ 197, "pending" },        { 198, "offline_unc" },  { 199, "udma_crc" },
+};
+
+static void ahci_diag(hw_out_t *o)
+{
+	ahci_t *a = &g_ahci;
+	volatile uint32_t *p = port_reg(a);
+	hw_begin(o, "disk", g_dev.name);
+	hw_ks(o, "driver", "ahci");
+	if (a->model[0]) hw_ks(o, "model", a->model);
+	hw_kv(o, "sata_gen", (p[0x28 / 4] >> 4) & 0xF);    /* PxSSTS.SPD */
+	hw_kv(o, "errors", a->n_err);
+	hw_kv(o, "timeouts", a->n_timeout);
+	hw_kv(o, "resets", a->n_reset);
+	hw_kv(o, "busy", a->n_busy);
+	hw_kv(o, "retries", 0);
+	hw_kv(o, "irq", a->n_irq);
+	hw_kv(o, "sleeps", a->n_sleep);
+	hw_kv(o, "link_err_cmds", a->n_serr);
+	hw_kv(o, "serr_bits", a->serr_bits);
+	hw_kv(o, "smart", a->smart_ok);
+	if (a->smart_ok) {
+		static uint8_t d[512];      /* under ahci_lock */
+		mutex_lock(&ahci_lock);
+		uint64_t keep_err = a->n_err;   /* a refused SMART command is not a media error */
+		int st = ahci_cmd_f(a, ATA_SMART, SMART_STATUS, 0, SMART_LBA, 0, 0);
+		/* D2H register FIS at FB + 0x40: LBA mid/high become 0xF4/0x2C when a
+		 * threshold is exceeded, stay 0x4F/0xC2 otherwise. */
+		uint8_t *rf = (uint8_t *)PHYS_TO_VIRT(a->fb_phys) + 0x40;
+		uint8_t mid = rf[5], hi = rf[6];
+		int rd = ahci_cmd_f(a, ATA_SMART, SMART_READ_DATA, 0, SMART_LBA, 1, 0);
+		if (rd == 0) memcpy(d, a->bounce, sizeof d);
+		a->n_err = keep_err;
+		mutex_unlock(&ahci_lock);
+		hw_ks(o, "smart_health", st != 0 ? "unknown" :
+		      (mid == 0x4F && hi == 0xC2) ? "ok" : (mid == 0xF4 && hi == 0x2C) ? "fail" : "unknown");
+		hw_kv(o, "smart_read", rd == 0);
+		if (rd == 0) {
+			for (int i = 0; i < 30; i++) {
+				const uint8_t *e = d + 2 + i * 12;
+				if (!e[0]) continue;
+				for (unsigned k = 0; k < sizeof smart_keys / sizeof smart_keys[0]; k++) {
+					if (smart_keys[k].id != e[0]) continue;
+					uint64_t raw = (uint64_t)e[5] | ((uint64_t)e[6] << 8) |
+					               ((uint64_t)e[7] << 16) | ((uint64_t)e[8] << 24);
+					if (e[0] == 194) raw &= 0xFF;   /* the rest are min/max on many drives */
+					hw_kv(o, smart_keys[k].key, raw);
+				}
+			}
+		}
+	}
+	hw_end(o);
+}
+
+static void ahci_irq(void)
+{
+	ahci_t *a = &g_ahci;
+	volatile uint32_t *p = port_reg(a);
+	uint32_t is = p[0x10 / 4];
+	p[0x10 / 4] = is & ~(1u << 30);              /* the issuer reads TFES itself */
+	a->abar[0x08 / 4] = 1u << a->port;           /* IS: this port's */
+	a->n_irq++;
+	uint64_t f = spin_lock_irq(&a->wlock);
+	wake_up(&a->wq);
+	spin_unlock_irq(&a->wlock, f);
+}
+
+#if defined(__x86_64__)
+/* The disk in /sys where Linux's libata puts it: port N is ataN+1, its own
+ * SCSI host N, the disk that host's target N:0:0 and device N:0:0:0 */
+static void ahci_sysfs_place(block_device_t *d, uint8_t bus, uint8_t dev, uint8_t fn, int port)
+{
+	kout_t o;
+	d->sysfs_pci = 1 + ((bus << 8) | (dev << 3) | fn);
+	kout_init(&o, d->sysfs_dir, sizeof d->sysfs_dir);
+	kout_s(&o, "ata"); kout_u(&o, (uint64_t)port + 1);
+	kout_s(&o, "/host"); kout_u(&o, (uint64_t)port);
+	kout_s(&o, "/target"); kout_u(&o, (uint64_t)port); kout_s(&o, ":0:0/");
+	kout_u(&o, (uint64_t)port); kout_s(&o, ":0:0:0/block");
+}
+#endif
+
+void ahci_init(void)
+{
+	g_ahci.msi = -1;   /* polled until the interrupt is set up below */
+#if defined(__x86_64__)
+	uint8_t bus, dev, fn;
+	if (pci_find_class(0x01, 0x06, 0x01, &bus, &dev, &fn) != 0) {
+		return;   /* no AHCI controller */
+	}
+
+	uint16_t cmd = pci_read16(bus, dev, fn, PCI_COMMAND);
+	pci_write16(bus, dev, fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER);
+
+	uint64_t abar = pci_read32(bus, dev, fn, PCI_BAR5) & ~0xFUL;
+	if (!abar) return;
+	pci_set_driver(bus, dev, fn, "ahci");
+	g_ahci.abar = (volatile uint32_t *)ioremap(abar, 0x2000,
+	                                            VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
+	/* Firmware need not leave these on, and without bus mastering DMA never runs. */
+	pci_write16(bus, dev, fn, PCI_COMMAND,
+	            pci_read16(bus, dev, fn, PCI_COMMAND) | PCI_CMD_MEM | PCI_CMD_MASTER);
+	g_ahci.abar[0x04 / 4] |= GHC_AE;        /* GHC.AE */
+
+	uint32_t pi = g_ahci.abar[0x0C / 4];    /* ports implemented */
+	int port = -1;
+	for (int i = 0; i < 32; i++) {
+		if (!(pi & (1u << i))) continue;
+		volatile uint32_t *p = (volatile uint32_t *)((uint8_t *)g_ahci.abar + 0x100 + i * 0x80);
+		if ((p[0x28 / 4] & 0x0F) != 3) continue;          /* PxSSTS.DET != 3 */
+		if (p[0x24 / 4] != 0x00000101) continue;          /* PxSIG != SATA disk */
+		port = i; break;
+	}
+	if (port < 0) { kprintf(KERN_INFO "ahci: no sata disk\n"); return; }
+	g_ahci.port = port;
+
+	/* One page holds the command list (1 KB) + received FIS (256 B) + command
+	 * table (256 B); a separate buffer is the DMA bounce. */
+	void *page = buddy_alloc(0);
+	void *bnc  = buddy_alloc(BOUNCE_ORDER);
+	if (!page || !bnc) return;
+	memset((void *)PHYS_TO_VIRT((uint64_t)page), 0, 4096);
+	g_ahci.clb_phys    = (uint64_t)page;
+	g_ahci.fb_phys     = (uint64_t)page + 0x400;
+	g_ahci.ctab_phys   = (uint64_t)page + 0x500;
+	g_ahci.ctab        = (uint8_t *)PHYS_TO_VIRT(g_ahci.ctab_phys);
+	g_ahci.bounce_phys = (uint64_t)bnc;
+	g_ahci.bounce      = (uint8_t *)PHYS_TO_VIRT((uint64_t)bnc);
+
+	volatile uint32_t *p = port_reg(&g_ahci);
+	p[0x18 / 4] &= ~(PxCMD_ST | PxCMD_FRE);                /* stop */
+	uint64_t g = 0;
+	while ((p[0x18 / 4] & (PxCMD_CR | PxCMD_FR)) && ++g < 100000000UL) ;
+	p[0x00 / 4] = (uint32_t)g_ahci.clb_phys;               /* PxCLB */
+	p[0x04 / 4] = (uint32_t)(g_ahci.clb_phys >> 32);
+	p[0x08 / 4] = (uint32_t)g_ahci.fb_phys;                /* PxFB */
+	p[0x0C / 4] = (uint32_t)(g_ahci.fb_phys >> 32);
+	p[0x30 / 4] = (uint32_t)-1;                            /* clear PxSERR */
+	p[0x18 / 4] |= PxCMD_FRE;
+	p[0x18 / 4] |= PxCMD_ST;                               /* start */
+
+	/* IDENTIFY → sector count (words 100-103, 48-bit LBA) */
+	uint64_t sectors = 0;
+	if (ahci_cmd(&g_ahci, ATA_IDENTIFY, 0, 1, 0) == 0) {
+		uint16_t *id = (uint16_t *)g_ahci.bounce;
+		memcpy(g_ahci.id, id, sizeof g_ahci.id);
+		g_ahci.id_ok = 1;
+		sectors = (uint64_t)id[100] | ((uint64_t)id[101] << 16) |
+		          ((uint64_t)id[102] << 32) | ((uint64_t)id[103] << 48);
+		if (!sectors) sectors = id[60] | ((uint32_t)id[61] << 16);   /* 28-bit fallback */
+		char sn[20];                                     /* words 10-19, bytes swapped */
+		for (int i = 0; i < 10; i++) {
+			sn[2 * i]     = (char)(id[10 + i] >> 8);
+			sn[2 * i + 1] = (char)(id[10 + i] & 0xFF);
+		}
+		block_copy_serial(g_dev.serial, sizeof(g_dev.serial), sn, sizeof(sn));
+		/* words 27-46 model, byte-swapped; words 82/85 bit 0: SMART supported/enabled */
+		int m = 0;
+		for (int i = 0; i < 20; i++) {
+			g_ahci.model[m++] = (char)(id[27 + i] >> 8);
+			g_ahci.model[m++] = (char)(id[27 + i] & 0xFF);
+		}
+		while (m > 0 && (g_ahci.model[m - 1] == ' ' || !g_ahci.model[m - 1])) m--;
+		g_ahci.model[m] = 0;
+		for (int i = 0; i < m; i++)
+			if ((unsigned char)g_ahci.model[i] < 0x21 || (unsigned char)g_ahci.model[i] > 0x7E)
+				g_ahci.model[i] = '_';
+		g_ahci.smart_ok = (id[82] & 1) && (id[85] & 1) && id[82] != 0xFFFF;
+	}
+
+	/* Completion by MSI from here on: D2H register FIS, PIO setup, DMA setup,
+	 * set device bits, task file error. */
+	g_ahci.wlock = (spinlock_t)SPINLOCK_INIT;
+	wait_queue_init(&g_ahci.wq);
+	int vec = pci_msi_attach(bus, dev, fn, ahci_irq, "ahci");
+	if (vec >= 0) {
+		p[0x10 / 4] = (uint32_t)-1;
+		g_ahci.abar[0x08 / 4] = (uint32_t)-1;
+		p[0x14 / 4] = 0x0Fu | (1u << 30);           /* PxIE: DHRE PSE DSE SDBE TFEE */
+		g_ahci.abar[0x04 / 4] |= 1u << 1;           /* GHC.IE */
+		g_ahci.msi = vec;
+	}
+	kprintf(KERN_INFO "ahci: completion by %s\n", g_ahci.msi >= 0 ? "MSI" : "polling");
+
+	block_sd_name(g_dev.name, sizeof g_dev.name);   /* sda: udev's disk rules match sd* only */
+	memcpy(g_dev.alias, "sata0", 6);
+	g_dev.size_blocks = sectors;
+	g_dev.flush = ahci_flush;
+	g_dev.recover = ahci_recover;
+	g_dev.read  = ahci_read;
+	g_dev.write = ahci_write;
+	g_dev.priv  = &g_ahci;
+	/* SG_IO: an AHCI port is a SCSI host of its own on Linux, the disk its 0:0:0 */
+	ahci_sat_ops.id = g_ahci.id_ok ? g_ahci.id : NULL;
+	g_dev.scsi = ahci_scsi;
+	g_dev.scsi_max_bytes = BOUNCE_BYTES;
+	g_dev.scsi_hctl[0] = (uint8_t)port;
+	ahci_sysfs_place(&g_dev, bus, dev, fn, port);
+	block_device_register(&g_dev);
+	hwdiag_register(ahci_diag);
+	kprintf(KERN_INFO "ahci: %s port %d, %lu MB\n", g_dev.name, port, (unsigned long)(sectors / 2048));
+#endif
+}

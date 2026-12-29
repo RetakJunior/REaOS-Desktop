@@ -1,39 +1,27 @@
 # REaOS Desktop
 
-**v0.0.1 geliştirme sürümü** · Rust, x86_64, VirtualBox
+**v0.0.1 · x86_64 · Deneysel canlı sistem**
 
-REaOS kendi BIOS ve UEFI yükleyicileriyle açılan deneysel bir işletim sistemidir. Çekirdek, pencere yöneticisi, uygulama çalışanları ve kurucu bu depoda geliştirilir.
+REaOS, sağlanan [Ranix C çekirdeğinin](https://github.com/RasifoX/ranix/tree/b0e0d1de55d52700e36ef1e9cfa2336eb9b373cc) geliştirilmiş bir türevidir. Ana sistem doğrudan bu ağacın çekirdeğini, sürücülerini, ELF yükleyicisini, init sürecini ve kabuğunu kullanır. Eski [Rust prototipi](archive/rust-desktop/) yalnızca arşivde tutulur.
 
-![REaOS deneme ve kurulum menüsü](docs/results/menu.png)
+![REaOS canlı oturumunda Harıbülbül](docs/results/desktop.png)
 
-## Linux üzerinde başlatma
+## Sanal makinede deneme
 
-Yalnızca VirtualBox kullanın. ISO’yu fiziksel diske veya USB’ye yazmayın. Ana bilgisayar klasörlerini, fiziksel diskleri ve USB cihazlarını makineye bağlamayın. Derleme ve denemeler yalnızca ayrılmış sanal makinelerde yapılır.
+ISO’yu yalnızca sanal DVD olarak kullanın. Fiziksel disk, USB, ana makine paylaşımı veya ağ bağlamayın. 1 GiB RAM ve iki sanal işlemci yeterli. Bu sürüm RAM üzerinde çalışır. Oturum kapandığında değişiklikler kaybolur. Kurulum gerekmez.
 
-Hazır paketi yeni bir klasöre açın. Kaynak depodan başlıyorsanız önce [derleme yönergesini](docs/BUILD.md) izleyin. Çalışan bir VirtualBox kurulumu, Bash ve Python 3 gerekir.
+- **1 veya Enter** ile terminali açın. `uname -a`, `ls /bin`, `cat /etc/os-release` ve `help` komutlarını deneyin.
+- **2** çekirdek bilgilerini, **3** ise `/bin` altındaki gerçek programları gösterir. **0** ana ekrana döner.
+- Terminalden `desktop` ile grafik menüyü tekrar açabilirsiniz.
 
-| Amaç | Komut |
-|---|---|
-| BIOS oturumunu aç | `bash REaOS.sh bios` |
-| Ayrı UEFI oturumunu aç | `bash REaOS.sh efi` |
-| Kurulumdan sonra DVD’yi çıkar ve diskten aç | `bash REaOS.sh bios installed` |
-| ISO’yu tekrar tak | `bash REaOS.sh bios live` |
+## Derleme ve test
 
-UEFI için son iki komutta da bios yerine efi yazın. Başlatıcıyı yalnızca ilgili makine kapalıyken çalıştırın. Başlatıcı yeni Desktop profilleri oluşturur. Geliştirme sırasında kullanılan Lab ve Check makinelerini kullanmaz. Sanal disklerin konumları sabit olduğundan ilk çalıştırmadan sonra klasörü taşımayın.
+Linux üzerinde `bash scripts/live-check.sh` çevrimdışı derlemeyi ve iki açılış testini ayrı Bubblewrap ortamlarında çalıştırır. Yeni ISO, ELF, SHA-256 listesi ve test kayıtları her seferinde yeni bir `out/live-*` klasörüne yazılır. [Gereksinimler ve komutlar](docs/BUILDING.md) · [Test sonuçları](docs/VALIDATION.md)
 
-**Dene** için 1 veya Enter, **Kur** için 2 kullanın. Kurulum ekranında K işlemi başlatır. Kurulum tamamlandığında VirtualBox penceresinden makineyi kapatıp installed seçeneğiyle başlatın. Aynı profilin deneme ve kurulum oturumları notları ve ayarları paylaşır. BIOS ve UEFI profillerinin diskleri ayrıdır.
+Ana bileşenler [çekirdek](kernel/main.c), [önyükleme ekranı](kernel/tty/splash.c), [grafik menü](userspace/desktop.c), [init](userspace/init.c) ve [kabuktur](userspace/sh.c). Harıbülbül amblemi [ortak görselden](branding/xaribulbul.png) üretilir.
 
-## Masaüstü
+Hedef Windows, Linux, macOS ve Android uygulamalarını çift tıklamayla açmak. Mevcut canlı sistemde klavye menüsü ve temel ELF programları var. Pencere yöneticisi, çift tıklama, dört platformda Brave ve tam uygulama uyumluluğu henüz hazır değil. [Brave incelemesi](docs/BRAVE.md)
 
-| Tuş | Uygulama | Kullanım |
-|---|---|---|
-| F1 | Terminal | help, pwd, ls, cd belgeler, cd /, cat not.txt, clear |
-| F2 | Hesap Makinesi | İki tam sayı ve bir işlem girin. Enter hesaplar, C temizler. |
-| F3 | Not Defteri | Ctrl+S kaydeder. En fazla 512 bayt, tek not. |
-| F4 | Dosyalar | Enter notu açar, Y klasör oluşturur, R notun adını değiştirir. |
-| F5 | Ayarlar | 1, 2 veya 3 ile masaüstü rengini kaydedin. |
-| F6 | Görev Yöneticisi | 1–6 ile ilgili uygulamayı kapatın. |
+## Kaynak ve lisans
 
-Esc etkin pencereyi kapatır. Klavye Türkçe Q düzenindedir. İlk sürümde uzun notların görünen kısmı pencere boyutuyla sınırlıdır.
-
-[Doğrulama sonuçları ve eksikler](docs/VALIDATION.md) · [Teknik ayrıntılar](docs/BUILD.md)
+Copyright (c) 2026 RasifoX. EUPL-1.2. 29 Aralık 2026 tarihinde REaOS için sistem kimliği, dosya ve komut adları, açılış amblemi, kabuk, grafik menü ve canlı imaj derlemesi değiştirildi. Bu sürüm bağımsız bir türevdir. [Lisans](LICENSE) · [Atıflar](NOTICE) · [Özgün kaynak lisans notları](LICENSING.md)

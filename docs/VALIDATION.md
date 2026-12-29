@@ -1,15 +1,17 @@
-# REaOS v0.0.1 geliştirme doğrulaması
+# REaOS Desktop v0.0.1 · 29 Aralık 2026
 
-Doğrulanan ISO SHA-256: `cb7026153eed11de6a6f70ea06dababf6fb0e0259cdaec4bbb0773939baff6c1`.
+Kaynak tabanı b0e0d1de. Önceki Rust sürümünün testleri ayrı arşivdedir.
 
-BIOS ve UEFI için ayrı, yeni VirtualBox Check makineleri kullanıldı. Her ikisi de ISO’dan açıldı; masaüstü, klavye girişi ve ayar/not kaydı kontrol edildi. Kurucu, işaretli ve geri kalan sektörleri boş olan ayrılmış sistem VDI’sine BIOS ve EFI önyükleme dosyalarını kopyaladı. ISO çıkarıldıktan sonra iki makine de kendi sanal diskinden soğuk açıldı. Not ve ayarlar korundu; nota ekleme, tekrar başlatma ve masaüstü uygulamalarını açma akışı tamamlandı.
+Test ortamı QEMU 10.2.1 TCG, x86_64, iki sanal işlemci, 1 GiB RAM, standart VGA, IDE DVD, SeaBIOS ve OVMF 4M. Ağ, USB, konuk diskleri ve paylaşılan klasörler yok. Clang ve LLD 21.1.8, musl 1.2.5 ve GRUB 2.14 kullanıldı.
 
-- [BIOS son açılış günlüğü](results/bios-verified.log)
-- [UEFI son açılış günlüğü](results/efi-verified.log)
-- [BIOS kurulum günlüğü](results/bios-install-verified.log)
-- [UEFI kurulum günlüğü](results/efi-install-verified.log)
-- [UEFI masaüstü ekran görüntüsü](results/desktop.png)
+| Deneme | BIOS | UEFI |
+|---|---|---|
+| Multiboot2, C çekirdeği, init ve grafik ekran | Geçti | Geçti |
+| 2 → sistem, 3 → programlar, 1 → kabuk | Geçti | Geçti |
+| uname -a ve /etc/os-release | Geçti | Geçti |
+| test_mmapshared | Geçti | Geçti |
+| test_compatfs /tmp | Geçti | Geçti |
 
-Bu sürüm hâlâ deneysel. Fareyle pencere taşıma, kesilen kurulum, disk doluluğu ve bozuk uygulama girdisi ayrı ayrı doğrulanmadı. Sürücü yalnızca sınırlı FAT32 kısa adları ve küçük dosyaları destekler; ağ ve dış uygulama yükleme yoktur.
+[Otomatik test](../tests/desktop_boot.py) · [Sistem](results/page2.png) · [Programlar](results/page3.png) · [Terminal](results/console.png)
 
-`python3 tools/verify.py` tam BIOS ve UEFI kabul akışını ayrı Check makinelerinde çalıştırır ve ekran görüntülerini `out/` altına alır. Aynı Check VM klasörleri varsa akış bunları ezmez ve çalışmayı reddeder; yeniden test için yalnızca daha önce oluşturulmuş Check VM’lerini VirtualBox’tan kapatıp kaldırın. Lab ve Desktop profillerine dokunmayın.
+Kayıtlar her çalıştırmada ISO ile aynı dizinde, firmware adına göre ayrılır. Derleme uyarıları mevcut. VirtualBox bu oturumda yetki kısıtlaması nedeniyle başlatılamadı. Gerçek donanım, kalıcı disk, ağ, tüm kaynak testleri ve Brave doğrulanmadı.

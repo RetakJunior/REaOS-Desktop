@@ -1,0 +1,402 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/*
+ * Thin entry points libc and programs expect, each over an existing primitive:
+ * positioned vectored I/O, the older time-setting calls, fd forms of xattr calls.
+ */
+
+typedef struct { int64_t tv_sec, tv_usec; } ktv_t;
+
+/* At most limit bytes (~0: all) of the vector at pos. */
+static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int write, size_t limit)
+{
+	if (pos < 0) return -EINVAL;
+	long bad = iov_check(iov, cnt);   /* syscall_io.c */
+	if (bad) return bad;
+	long total = 0;
+	for (int i = 0; i < cnt && (size_t)total < limit; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
+		if (!v.iov_base || v.iov_len == 0) continue;
+		if (v.iov_len > limit - (size_t)total) v.iov_len = limit - (size_t)total;
+		long r = write ? sys_pwrite64(fd, v.iov_base, v.iov_len, pos + total)
+		               : sys_pread64(fd, v.iov_base, v.iov_len, pos + total);
+		if (r < 0) return total ? total : r;
+		total += r;
+		if ((size_t)r < v.iov_len) break;
+	}
+	return total;
+}
+
+static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
+{
+	return iov_at_upto(fd, iov, cnt, pos, write, ~(size_t)0);
+}
+
+static long sys_preadv(int fd, const iovec_t *iov, int cnt, off_t pos)  { return iov_at(fd, iov, cnt, pos, 0); }
+static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return iov_at(fd, iov, cnt, pos, 1); }
+
+/* offset -1 means the file position. The RWF_ flags Linux knows (HIPRI..ATOMIC)
+ * are hints here; any other bit is EOPNOTSUPP, as on Linux. */
+#define RWF_KNOWN  0x7f
+#define RWF_NOWAIT 0x08
+
+/* RWF_NOWAIT on a read, as Linux's IOCB_NOWAIT: of want bytes at pos, how many
+ * the file has in memory already (its pages cached, holes too), up to the first
+ * page that would need the disk; past the end counts as there (the read stops
+ * there by itself). A file with no page_cached fop is all in memory (tmpfs,
+ * ramfs) or not a disk's (a pipe, a socket): no limit. LTP preadv203: a
+ * cache-cold read must come back short or EAGAIN, not wait. */
+static vfs_file_t *fd_file(int fd);
+static vfs_file_t *fd_file_get(int fd);
+
+static size_t nowait_span(vfs_file_t *f, off_t pos, size_t want)
+{
+	if (!S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->page_cached || pos < 0)
+		return want;
+	uint64_t at = (uint64_t)pos, end = want > ~0ULL - at ? ~0ULL : at + want;
+	while (at < end) {
+		if (at >= (uint64_t)f->inode->size) return want;
+		if (!f->inode->fops->page_cached(f, (off_t)(at & ~(uint64_t)(PAGE_SIZE - 1)))) break;
+		at = (at | (PAGE_SIZE - 1)) + 1;
+	}
+	return at >= end ? want : (size_t)(at - (uint64_t)pos);
+}
+
+static size_t iov_bytes(const iovec_t *iov, int cnt)
+{
+	size_t n = 0;
+	for (int i = 0; i < cnt; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) break;
+		n += v.iov_len;
+	}
+	return n;
+}
+
+static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
+{
+	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	if (!(flags & RWF_NOWAIT)) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
+	long bad = iov_check(iov, cnt);
+	if (bad) return bad;
+	vfs_file_t *f = fd_file_get(fd);   /* held: the reads below copy to user memory */
+	if (!f) return -EBADF;
+	off_t at = pos == -1 ? f->pos : pos;
+	size_t want = iov_bytes(iov, cnt);
+	size_t span = want ? nowait_span(f, at, want) : 0;
+	long r;
+	if (want && !span) r = -EAGAIN;
+	else if (span == want) r = pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
+	else if (pos != -1) r = iov_at_upto(fd, iov, cnt, pos, 0, span);
+	else {
+		r = iov_at_upto(fd, iov, cnt, at, 0, span);
+		if (r > 0) f->pos = at + r;
+	}
+	fput(f);
+	return r;
+}
+static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
+{
+	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	return pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
+}
+
+static long utimes_common(int dirfd, const char *path, const ktv_t *utv)
+{
+	if (!utv) return do_utimensat(dirfd, path, NULL, 0, 0);
+	ktv_t tv[2];
+	if (copy_from_user(tv, utv, sizeof(tv)) != 0) return -EFAULT;
+	if (tv[0].tv_usec < 0 || tv[0].tv_usec >= 1000000 || tv[1].tv_usec < 0 || tv[1].tv_usec >= 1000000)
+		return -EINVAL;
+	struct { int64_t sec, nsec; } ts[2] = {
+		{ tv[0].tv_sec, tv[0].tv_usec * 1000 }, { tv[1].tv_sec, tv[1].tv_usec * 1000 } };
+	return do_utimensat(dirfd, path, ts, 0, 1);
+}
+
+#ifdef SYS_ARCH_UTIME
+static long sys_utimes(const char *path, const ktv_t *utv) { return utimes_common(AT_FDCWD, path, utv); }
+static long sys_futimesat(int dirfd, const char *path, const ktv_t *utv) { return utimes_common(dirfd, path, utv); }
+static long sys_utime(const char *path, const int64_t *ubuf)
+{
+	if (!ubuf) return do_utimensat(AT_FDCWD, path, NULL, 0, 0);
+	int64_t b[2];
+	if (copy_from_user(b, ubuf, sizeof(b)) != 0) return -EFAULT;
+	struct { int64_t sec, nsec; } ts[2] = { { b[0], 0 }, { b[1], 0 } };
+	return do_utimensat(AT_FDCWD, path, ts, 0, 1);
+}
+#endif
+
+static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
+{
+	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
+	if (!access_ok((void *)addr, len)) return -ENOMEM;
+	size_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+	vm_space_t *vm = task_current()->vm;
+	for (size_t i = 0; i < pages; i++) {
+		uint64_t va = addr + i * PAGE_SIZE;
+		uint8_t in = user_pages_mapped((void *)va, 1) ? 1 : 0;
+		if (!in) {
+			int known = 0;
+			vfs_file_t *file = NULL;
+			off_t foff = 0;
+			uint64_t f = spin_lock_irq(&vm->fault_lock);
+			for (vma_t *v = vm->vmas; v && !known; v = v->next) {
+				known = va >= v->vaddr && va < v->vaddr + v->size;
+				/* a file's page this mapping has not touched may be in memory
+				 * all the same: ask the file (mapped lazily since c1057) */
+				if (known && v->file && !(v->flags & VMA_ANON) && v->file->inode &&
+				    v->file->inode->fops && v->file->inode->fops->page_cached) {
+					file = v->file;
+					__atomic_add_fetch(&file->refcount, 1, __ATOMIC_SEQ_CST);
+					foff = (off_t)(v->pgoff + (va - v->vaddr));
+				}
+			}
+			spin_unlock_irq(&vm->fault_lock, f);
+			if (!known && !swap_pte_at(vm, va)) return -ENOMEM;   /* nothing mapped there */
+			if (file) {
+				in = file->inode->fops->page_cached(file, foff) ? 1 : 0;
+				fput(file);
+			}
+		}
+		if (copy_to_user(uvec + i, &in, 1) != 0) return -EFAULT;
+	}
+	return 0;
+}
+
+/* cachestat(2), as Linux 6.5: of the file's pages in [off, off + len) (len 0:
+ * to the end), how many are in memory and how many of those are dirty. A file
+ * with page_cached asks it (2: cached and dirty); a regular file without one
+ * lives in memory (tmpfs, ramfs), every page inside its size cached; anything
+ * else has no pages. Writes here are synchronous and evicted pages leave no
+ * record, so nr_writeback, nr_evicted and nr_recently_evicted are 0. flags is
+ * reserved (EINVAL), a hugetlbfs file EOPNOTSUPP, and as Linux 6.10 only a
+ * caller who could write the file (opened for writing, its owner, or write
+ * permission) may ask: EPERM, so a reader cannot watch another user's
+ * access pattern through the cache. */
+struct cachestat_range_u { uint64_t off, len; };
+struct cachestat_u { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
+
+static long cachestat_count(vfs_file_t *f, uint64_t first, uint64_t last, struct cachestat_u *cs)
+{
+	vfs_inode_t *in = f->inode;
+	if (!S_ISREG(in->mode) || !in->size) return 0;
+	uint64_t end = ((uint64_t)in->size - 1) / PAGE_SIZE;
+	if (last > end) last = end;
+	if (first > last) return 0;
+	if (!in->fops || !in->fops->page_cached) { cs->nr_cache = last - first + 1; return 0; }
+	for (uint64_t i = first; i <= last; i++) {
+		if (!((i - first + 1) & 1023) && task_has_actionable_signal()) return -EINTR;
+		int c = in->fops->page_cached(f, (off_t)(i * PAGE_SIZE));
+		if (c) cs->nr_cache++;
+		if (c == 2) cs->nr_dirty++;
+	}
+	return 0;
+}
+
+static int cachestat_allowed(vfs_file_t *f)
+{
+	vfs_inode_t *in = f->inode;
+	if ((f->flags & 3) != O_RDONLY || fs_owner_or_capable(in->uid, in->gid)) return 1;
+	fs_cred_t c;
+	fs_cred_task(task_current(), &c);
+	return fs_permission(&c, in->mode, in->uid, in->gid, FS_MAY_WRITE) == 0;
+}
+
+static long sys_cachestat(int fd, const struct cachestat_range_u *urange,
+                          struct cachestat_u *ucs, unsigned flags)
+{
+	struct cachestat_range_u r;
+	if (copy_from_user(&r, urange, sizeof r) != 0) return -EFAULT;
+	if (flags) return -EINVAL;
+	vfs_file_t *f = fd_file_get(fd);
+	if (!f) return -EBADF;
+	if (f->inode->fops && f->inode->fops->mmap_align > PAGE_SIZE) { fput(f); return -EOPNOTSUPP; }
+	if (!cachestat_allowed(f)) { fput(f); return -EPERM; }
+	uint64_t first = r.off / PAGE_SIZE;
+	uint64_t last = !r.len ? ~0ULL : r.len - 1 > ~0ULL - r.off ? ~0ULL : (r.off + r.len - 1) / PAGE_SIZE;
+	struct cachestat_u cs = { 0 };
+	long e = cachestat_count(f, first, last, &cs);
+	fput(f);
+	if (e) return e;
+	return copy_to_user(ucs, &cs, sizeof cs) != 0 ? -EFAULT : 0;
+}
+
+static vfs_file_t *fd_file(int fd)
+{
+	process_t *p = task_current();
+	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
+	return (f && f->inode) ? f : NULL;
+}
+
+/* fd_file with a reference, released with fput: a call that copies from or to
+ * user memory (which may fault and sleep) keeps its file while a sibling
+ * thread closes the fd, as Linux's fdget */
+static vfs_file_t *fd_file_get(int fd)
+{
+	process_t *p = task_current();
+	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;
+	if (f && !f->inode) { fput(f); f = NULL; }
+	return f;
+}
+
+/* REaOS reads ahead on its own; the call only says whether it could, as
+ * Linux's ksys_readahead: EBADF for no file or one not open for reading,
+ * EINVAL for anything but a regular file or a block device (a directory, a
+ * pipe, a socket, an event fd...), which REaOS all said yes to (LTP
+ * readahead01). */
+static long sys_readahead(int fd, off_t off, size_t count)
+{
+	(void)off; (void)count;
+	vfs_file_t *f = fd_file(fd);
+	if (!f) return -EBADF;
+	if ((f->flags & 3) == O_WRONLY) return -EBADF;
+	mode_t m = f->inode->mode;
+	if (!S_ISREG(m) && !S_ISBLK(m)) return -EINVAL;
+	return 0;
+}
+
+/* syncfs(2), unlike sync(2), reports a writeback error, as fsync does: a caller
+ * that installs a file (reaos-boot) must learn that it did not reach the disk. */
+static long sys_syncfs(int fd)
+{
+	if (!fd_file(fd)) return -EBADF;
+	int r = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	r = ext2_sync_all();
+#endif
+	int b = block_flush_all();
+	return r ? r : b;
+}
+
+static long fsetxattr_file(vfs_file_t *f, const char *n, const void *v, size_t s, int flags)
+{
+	if (flags & ~(1 | 2)) return -EINVAL;   /* only XATTR_CREATE, XATTR_REPLACE */
+	char kname[XATTR_NAME_MAX_LEN + 1];
+	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
+	if (!xattr_ns(kname)) return -EOPNOTSUPP;
+	if (s > XATTR_VALUE_MAX) return -E2BIG;
+	if (f->mnt_flags & MS_RDONLY) return -EROFS;
+	/* as the path form (xattr_set): the fd's open mode does not matter */
+	{ int pr = xattr_permission(f->inode, kname, 1); if (pr) return pr; }
+	void *kv = NULL;
+	if (s) {
+		kv = kmalloc(s);
+		if (!kv) return -ENOMEM;
+		if (copy_from_user(kv, v, s) != 0) { kfree(kv); return -EFAULT; }
+	}
+	vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = kname, .xval = kv, .xlen = s, .xflags = flags };
+	int r = vfs_inode_setattr(f->inode, &a);
+	if (kv) kfree(kv);
+	return r;
+}
+
+static long sys_fsetxattr(int fd, const char *n, const void *v, size_t s, int flags)
+{
+	vfs_file_t *f = fd_file_get(fd);
+	if (!f) return -EBADF;
+	long r = fsetxattr_file(f, n, v, s, flags);
+	fput(f);
+	return r;
+}
+
+static long sys_fremovexattr(int fd, const char *n)
+{
+	vfs_file_t *f = fd_file_get(fd);   /* held across the copy and the set */
+	if (!f) return -EBADF;
+	char kname[XATTR_NAME_MAX_LEN + 1];
+	long r = xattr_name_in(kname, sizeof(kname), n);
+	if (!r && !xattr_ns(kname)) r = -EOPNOTSUPP;
+	if (!r && (f->mnt_flags & MS_RDONLY)) r = -EROFS;
+	if (!r) r = xattr_permission(f->inode, kname, 1);
+	if (!r) {
+		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
+		r = vfs_inode_setattr(f->inode, &a);
+	}
+	fput(f);
+	return r;
+}
+
+static long sys_flistxattr(int fd, char *ulist, size_t size)
+{
+	vfs_file_t *f = fd_file_get(fd);
+	if (!f) return -EBADF;
+	ssize_t r;
+	if (size == 0) r = vfs_inode_listxattr(f->inode, NULL, 0);
+	else {
+		if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
+		char *kl = kmalloc(size);
+		if (!kl) r = -ENOMEM;
+		else {
+			r = vfs_inode_listxattr(f->inode, kl, size);
+			if (r >= 0 && copy_to_user(ulist, kl, (size_t)r) != 0) r = -14;
+			kfree(kl);
+		}
+	}
+	fput(f);
+	return r;
+}
+
+/* As Linux: a negative pid is EINVAL, an unknown one ESRCH; SCHED_FIFO has no
+ * slice (0), every other policy the default one */
+static long sys_sched_rr_get_interval(pid_t pid, int64_t *uts)
+{
+	if (pid < 0) return -EINVAL;
+	process_t *p = pid ? proc_get_user(pid) : task_current();
+	if (!p) return -ESRCH;
+	int fifo = p->sched_policy == SCHED_FIFO;
+	if (pid) proc_put(p);
+	int64_t ts[2] = { 0, fifo ? 0 : 100000000 };
+	return copy_to_user(uts, ts, sizeof(ts)) == 0 ? 0 : -14;
+}
+
+static long sys_setdomainname(const char *name, size_t len)
+{
+	uts_namespace_t *ns = current_uts();
+	if (!uts_ns_may_set()) return -EPERM;   /* CAP_SYS_ADMIN over the namespace's owner */
+	if (len >= sizeof(ns->domainname)) return -EINVAL;
+	if (copy_from_user(ns->domainname, name, len) != 0) return -EFAULT;
+	ns->domainname[len] = '\0';
+	uts_proc_notify();
+	return 0;
+}
+
+/* No protection keys here: the honest answer to "give me one" */
+static long sys_pkey_alloc(unsigned long flags, unsigned long rights)
+{
+	(void)rights;
+	return flags ? -22 : -28;   /* ENOSPC */
+}
+
+static long sys_pkey_mprotect(uint64_t addr, size_t len, int prot, int pkey)
+{
+	return pkey == -1 ? sys_mprotect(addr, len, prot) : -22;
+}
+
+/* RESOLVE_ restrictions are not enforced, and silently ignoring one would defeat
+ * its caller: such a request fails so it falls back to its own checks. */
+static long sys_openat2(int dirfd, const char *path, const void *uhow, size_t size)
+{
+	struct { uint64_t flags, mode, resolve; } how;
+	if (size < sizeof(how)) return -EINVAL;
+	if (copy_from_user(&how, uhow, sizeof(how)) != 0) return -EFAULT;
+	if (how.resolve) return -ENOSYS;
+	return sys_openat(dirfd, path, (int)how.flags, (mode_t)how.mode);
+}
+
+/* fchmodat with flags. A symlink has no mode of its own: with
+ * AT_SYMLINK_NOFOLLOW naming one it is EOPNOTSUPP, anything else changes. */
+static long sys_fchmodat2(int d, const char *p, mode_t m, int flags)
+{
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+	long er;
+	if (empty_path_attr(d, p, flags, 1, m, 0, 0, &er)) return er;
+	if (!(flags & AT_SYMLINK_NOFOLLOW)) return sys_fchmodat(d, p, m);
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	int r = resolve_path(kp, d, p);
+	if (r) return r;
+	return vfs_lchmod(kp, m);
+}

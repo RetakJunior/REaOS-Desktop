@@ -1,0 +1,29 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#ifndef KERNEL_TIME_H
+#define KERNEL_TIME_H
+
+/* Kernel time in one place. kernel_ticks counts timer interrupts since boot at
+ * TIMER_HZ (board.h); mono_ns() is CLOCK_MONOTONIC in nanoseconds; the wall
+ * clock is read from and written to the board's RTC. */
+
+#include <uapi/types.h>
+#include <kernel/board.h>
+
+extern volatile uint64_t kernel_ticks;           /* kernel/sched.c */
+
+uint64_t mono_ns(void);                          /* kernel/sys/syscall_proc.c */
+void reaos_monotime(int64_t *sec, int64_t *nsec);
+void reaos_walltime(int64_t *sec, int64_t *nsec);
+/* monotonic and wall time at one monotonic instant (ns), without reading the clock again */
+void reaos_times_at(uint64_t mono_ns, int64_t *msec, int64_t *mnsec, int64_t *rsec, int64_t *rnsec);
+
+void    rtc_init(void);                          /* read the RTC into the wall clock */
+int64_t arch_rtc_read(void);                     /* board code: RTC as Unix seconds */
+void    arch_rtc_write(int64_t epoch_sec);
+
+uint64_t timerfd_run_due(uint64_t now_ns);       /* kernel/sys/syscall_event.c: fire due timerfds, next end or ~0 */
+
+#endif

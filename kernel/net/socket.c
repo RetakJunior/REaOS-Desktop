@@ -1,0 +1,821 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/net/socket.h>
+#include <kernel/net/net.h>
+#include <kernel/net/icmpv6.h>
+#include <kernel/lib/string.h>
+#include <kernel/mm/heap.h>
+#include <kernel/kprintf.h>
+#include <kernel/proc.h>
+#include <kernel/cgroup.h>
+#include <kernel/net/tcp.h>
+#include <kernel/errno.h>
+#include <kernel/vfs.h>
+#include <kernel/time.h>
+
+/* ── global socket table (dynamic) ──────────────────────── */
+
+#define GSOCK_INIT_CAP CONFIG_GSOCK_INIT_CAP
+
+socket_t **gsock;
+int        gsock_cap;
+int        gsock_cnt;
+spinlock_t gsock_lock = SPINLOCK_INIT;
+
+int gsock_count(void) { return gsock_cnt; }
+
+static void gsock_ensure(void)
+{
+    if (gsock_cnt < gsock_cap) return;
+    int nc = gsock_cap ? gsock_cap * 2 : GSOCK_INIT_CAP;
+    socket_t **nb = kmalloc((size_t)nc * sizeof(socket_t *));
+    if (!nb) return;
+    memset(nb, 0, (size_t)nc * sizeof(socket_t *));
+    if (gsock) { memcpy(nb, gsock, (size_t)gsock_cap * sizeof(socket_t *)); kfree(gsock); }
+    gsock = nb; gsock_cap = nc;
+}
+
+void sock_register(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap; i++)
+        if (gsock[i] == s) { spin_unlock_irq(&gsock_lock, f); return; }  /* already registered */
+    /* find empty slot */
+    for (int i = 0; i < gsock_cap; i++) {
+        if (!gsock[i]) { gsock[i] = s; gsock_cnt++; spin_unlock_irq(&gsock_lock, f); return; }
+    }
+    /* no empty slot — grow, then take the first freshly-added slot */
+    gsock_ensure();
+    for (int i = 0; i < gsock_cap; i++) {
+        if (!gsock[i]) { gsock[i] = s; gsock_cnt++; break; }
+    }
+    spin_unlock_irq(&gsock_lock, f);
+}
+
+void sock_unregister(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap; i++) {
+        if (gsock[i] == s) { gsock[i] = NULL; gsock_cnt--; break; }
+    }
+    spin_unlock_irq(&gsock_lock, f);
+}
+
+/* Egress for an IPv4 destination from socket s. SO_BINDTODEVICE fixes the
+ * device. Otherwise a socket whose local address belongs to one device leaves
+ * through that device when it has a route there: with cable and Wi-Fi on one
+ * subnet, a connection made to (or bound to) eth0's address keeps using eth0
+ * and eth0's address both ways. Without such a route the main table decides. */
+netdev_t *sock_route4(socket_t *s, uint32_t dst)
+{
+    if (s->bound_dev) return net_route_dev(dst, s->bound_dev);
+    netdev_t *lo = &current_net_ns()->lo;
+    netdev_t *own = (s->local_ip && (s->local_ip >> 24) != 127) ? net_dev_by_ip(s->local_ip) : NULL;
+    if (own) {
+        netdev_t *d = net_route_dev(dst, own);
+        if (d != lo) return d;
+    }
+    return net_route_dev(dst, NULL);
+}
+
+socket_t *sock_alloc(int domain, int type, int proto)
+{
+    socket_t *s = kmalloc(sizeof(*s));
+    if (!s) return NULL;
+    memset(s, 0, sizeof(*s));
+    wait_queue_init(&s->accept_wq);
+    s->refcount = 1;
+    s->domain = domain;
+    s->type   = type;
+    s->proto  = proto;
+    s->tcp_state = TCP_CLOSED;
+    s->recv_lock = (spinlock_t)SPINLOCK_INIT;
+    s->net_ns    = net_ns_get(current_net_ns());   /* the fd may outlive every process in it */
+    s->so_rcvbuf = SOCK_RCVBUF_DEFAULT;
+    s->so_sndbuf = 65536;
+    return s;
+}
+
+void sock_hold(socket_t *s)
+{
+    if (s) atomic_fetch_add32((volatile uint32_t *)&s->refcount, 1);
+}
+
+/* Drop a reference. The registry lookups (sock_*_deliver, tcp_sock_find*) bump
+ * the count under gsock_lock before releasing it, so a concurrent close cannot
+ * free the socket out from under an in-flight RX/tick path: the teardown only
+ * unregisters it (removing it from future lookups) and drops the "alive"
+ * reference; the last holder does the actual free. */
+void sock_put(socket_t *s)
+{
+    if (!s) return;
+    if (atomic_sub_fetch32((volatile uint32_t *)&s->refcount, 1) != 0) return;
+    skb_t *skb = s->recv_head;
+    while (skb) { skb_t *n = skb->next; skb_free(skb); skb = n; }
+    if (s->type == SOCK_STREAM) { tcp_sock_free(s); }
+    if (s->domain == AF_PACKET) {
+        packet_ring_free(s);
+        __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
+    }
+    kfree(s->filter);   /* packet and netlink sockets take one */
+    kfree(s->mc6);
+    kfree(s->udp_cork);
+    kfree(s->tcp_hold);
+    net_ns_put(s->net_ns);
+    cgroup_file_release(s->cg, sizeof(*s));
+    kfree(s);
+}
+
+void sock_free(socket_t *s)
+{
+    if (!s) return;
+    sock_unregister(s);
+    sock_put(s);   /* drop the alive reference; frees once no lookup holds it */
+}
+
+/* The listen queue. listen(fd, n) keeps n, capped at net.core.somaxconn (a
+ * negative n too, as Linux reads it unsigned), and the queue takes n + 1
+ * connections (Linux sk_acceptq_is_full: len > max). Every connection a
+ * listener has not accepted is a socket in the kernel; before this model the
+ * queue had no end and each connect() to a listener nobody served cost one. */
+int net_somaxconn = 4096;   /* Linux's default since 5.4 */
+
+int sock_backlog_of(int backlog)
+{
+    return (unsigned)backlog > (unsigned)net_somaxconn ? net_somaxconn : backlog;
+}
+
+int sock_acceptq_full(const socket_t *ls)
+{
+    return __atomic_load_n(&ls->acceptq_len, __ATOMIC_RELAXED) > (uint32_t)ls->backlog;
+}
+
+void sock_acceptq_add_locked(socket_t *ls, socket_t *c)
+{
+    c->accept_head = NULL;   /* the field is the list link */
+    if (!ls->accept_head) ls->accept_head = c;
+    else                  ls->accept_tail->accept_head = c;
+    ls->accept_tail = c;
+    __atomic_store_n(&ls->acceptq_len, ls->acceptq_len + 1, __ATOMIC_RELAXED);
+}
+
+socket_t *sock_acceptq_take_locked(socket_t *ls)
+{
+    socket_t *c = ls->accept_head;
+    if (!c) return NULL;
+    ls->accept_head = c->accept_head;
+    if (!ls->accept_head) ls->accept_tail = NULL;
+    c->accept_head = NULL;
+    __atomic_store_n(&ls->acceptq_len, ls->acceptq_len - 1, __ATOMIC_RELAXED);
+    return c;
+}
+
+socket_t *sock_acceptq_detach_locked(socket_t *ls)
+{
+    socket_t *q = ls->accept_head;
+    ls->accept_head = ls->accept_tail = NULL;
+    __atomic_store_n(&ls->acceptq_len, 0, __ATOMIC_RELAXED);
+    return q;
+}
+
+int sock_own(socket_t *s)
+{
+    return cgroup_charge_file(&s->cg, 0, sizeof(*s)) ? -12 : 0;
+}
+
+/* A stream's receive window goes through whatever the budget says, or a session
+ * at its limit could not so much as report that: the overshoot stops at one window
+ * per socket, and past it the budget refuses. Datagrams have no such need. */
+static int sock_stream_room(const socket_t *s)
+{
+    return s->type == SOCK_STREAM && s->rcv_buffered < s->so_rcvbuf;
+}
+
+/* From receive paths with no meaningful current task. */
+int sock_charge_skb(socket_t *s, skb_t *skb)
+{
+    if (!s->cg) return 0;
+    if (cgroup_charge_to(s->cg, SKB_TRUESIZE(skb), sock_stream_room(s)) != 0) return -1;
+    skb->cg = s->cg;
+    return 0;
+}
+
+void sock_queue_skb(socket_t *s, skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    skb->next = NULL;
+    if (s->recv_tail) s->recv_tail->next = skb;
+    else              s->recv_head = skb;
+    s->recv_tail = skb;
+    s->rcv_buffered += skb->len;
+    process_t *w = s->recv_waiter;
+    s->recv_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
+    sock_notify(s);
+}
+
+/* A datagram socket (UDP, ping, raw ICMP) queues only what fits in its
+ * receive buffer, each skb counted at its full size, as Linux's
+ * __udp_enqueue_schedule_skb: while what is queued is over so_rcvbuf a new
+ * datagram is dropped. Frees skb and returns -1 when it is dropped. */
+static int sock_queue_dgram(socket_t *s, skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    long held = 0;
+    for (skb_t *q = s->recv_head; q && held <= (long)s->so_rcvbuf; q = q->next)
+        held += SKB_TRUESIZE(q);
+    if (held > (long)s->so_rcvbuf) {
+        spin_unlock_irq(&s->recv_lock, f);
+        skb_free(skb);
+        return -1;
+    }
+    skb->next = NULL;
+    if (s->recv_tail) s->recv_tail->next = skb;
+    else              s->recv_head = skb;
+    s->recv_tail = skb;
+    process_t *w = s->recv_waiter;
+    s->recv_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
+    sock_notify(s);
+    return 0;
+}
+
+/* ── AF_UNIX send ────────────────────────────────────────── */
+
+/* who sent it: the receiver may ask (SO_PASSCRED). Chromium's zygote learns
+ * its children's pids this way and CHECKs that it did. */
+static void unix_skb_cred(skb_t *skb)
+{
+    process_t *p = task_current();
+    skb->cred_pid = p ? (int32_t)p->tgid : 0;
+    skb->cred_uid = p ? p->uid : 0;
+    skb->cred_gid = p ? p->gid : 0;
+    skb->cred_tick = kernel_ticks;
+}
+
+/* The sender pays, not the receiver: a session must not be able to fill a host
+ * process's queue for free. -11 when its budget is spent; returns what it took. */
+/* A datagram (or seqpacket) receiver holds at most UNIX_DGRAM_QLEN messages,
+ * as Linux's net.unix.max_dgram_qlen: past that a sender gets EAGAIN (and a
+ * blocking one waits) instead of queueing until memory runs out. */
+#define UNIX_DGRAM_QLEN 512
+
+/* A stream's unread bytes are bounded by the sender's send buffer, as on Linux
+ * (212992 by default, SO_SNDBUF clamped to 1 MB here). Each skb counts its data
+ * and a fixed overhead, so a stream of one-byte writes is bounded too. There was
+ * no bound at all: a writer whose reader never read queued until the OOM killer
+ * took bystanders, the memory in no process (found by test_fuzz). */
+#define UNIX_STREAM_SNDBUF     212992u
+#define UNIX_STREAM_SNDBUF_MAX (1u << 20)
+#define UNIX_SKB_OVERHEAD      512u
+
+static int unix_peer_full(const socket_t *s, socket_t *peer)
+{
+    if (peer->type == SOCK_STREAM) {
+        uint32_t limit = s->so_sndbuf < UNIX_STREAM_SNDBUF ? UNIX_STREAM_SNDBUF : s->so_sndbuf;
+        if (limit > UNIX_STREAM_SNDBUF_MAX) limit = UNIX_STREAM_SNDBUF_MAX;
+        uint32_t queued = 0;
+        uint64_t f = spin_lock_irq(&peer->recv_lock);
+        for (skb_t *q = peer->recv_head; q && queued < limit; q = q->next)
+            queued += q->len + UNIX_SKB_OVERHEAD;
+        spin_unlock_irq(&peer->recv_lock, f);
+        return queued >= limit;
+    }
+    int n = 0;
+    uint64_t f = spin_lock_irq(&peer->recv_lock);
+    for (skb_t *q = peer->recv_head; q && n < UNIX_DGRAM_QLEN; q = q->next) n++;
+    spin_unlock_irq(&peer->recv_lock, f);
+    return n >= UNIX_DGRAM_QLEN;
+}
+
+/* 1 when a send on s would not wait for its peer's queue (poll's POLLOUT) */
+int unix_can_send(socket_t *s)
+{
+    socket_t *peer = s->unix_peer;
+    return !peer || !unix_peer_full(s, peer);
+}
+
+int unix_send(socket_t *s, const void *data, uint16_t len)
+{
+    socket_t *peer = s->unix_peer;
+    /* never connected: ENOTCONN, no SIGPIPE (Linux unix_stream_sendmsg); a
+     * peer that went, or a shutdown, is the broken pipe */
+    if (!peer && !s->pc_set && !s->unix_wr_shut) return -ENOTCONN;
+    if (!peer || s->unix_wr_shut) return -EPIPE;
+    return unix_send_to(s, peer, data, len);
+}
+
+/* Queue one message (a stream's piece) on peer: s's peer, or for a datagram
+ * sent by name the socket bound to it (held by the caller). */
+int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
+{
+    if (s->unix_wr_shut) return -EPIPE;
+    /* a datagram (or seqpacket) is one message, whole: a stream is cut to skbs.
+     * An empty datagram is still one, as on Linux (eudev's workers report
+     * "done" with a write of 0 bytes); an empty stream write sends nothing. */
+    int whole = s->type != SOCK_STREAM;
+    if (!len && !whole) return 0;
+    if (unix_peer_full(s, peer)) return -EAGAIN;
+    skb_t *skb = whole ? skb_alloc_big(len) : skb_alloc();
+    if (!skb) return -ENOMEM;
+    if (!whole && len > SKB_DATA_MAX) len = SKB_DATA_MAX;
+    memcpy(skb->data, data, len);
+    skb->len = len;
+    unix_skb_cred(skb);
+    if (whole && s->unix_path_len > 0 && s->unix_path_len <= (int)sizeof(skb->unix_src)) {   /* recvfrom's name */
+        memcpy(skb->unix_src, s->unix_path, (size_t)s->unix_path_len);
+        skb->unix_src_len = (uint8_t)s->unix_path_len;
+    }
+    void *cg = cgroup_current();
+    if (cgroup_charge_to(cg, SKB_TRUESIZE(skb), sock_stream_room(peer)) != 0) {
+        skb_free(skb);
+        return -EAGAIN;
+    }
+    skb->cg = cg;
+    sock_queue_skb(peer, skb);
+    return (int)len;
+}
+
+/* SCM_RIGHTS: deliver data plus in-flight passed files to the peer in one skb.
+ * On failure the caller drops the held file references. */
+int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles)
+{
+    socket_t *peer = s->unix_peer;
+    if (!peer) return -EPIPE;
+    return unix_send_scm_to(s, peer, data, len, files, nfiles);
+}
+
+/* The same to a named datagram socket the caller holds (sendmsg by name). */
+int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len, void **files, int nfiles)
+{
+    if (s->unix_wr_shut) return -EPIPE;
+    if (unix_peer_full(s, peer)) return -EAGAIN;
+    int whole = s->type != SOCK_STREAM;
+    skb_t *skb = whole ? skb_alloc_big(len) : skb_alloc();
+    if (!skb) return -ENOMEM;
+    if (!whole && len > SKB_DATA_MAX) len = SKB_DATA_MAX;
+    if (len) memcpy(skb->data, data, len);
+    skb->len = len;
+    unix_skb_cred(skb);
+    if (nfiles > SKB_SCM_MAX) nfiles = SKB_SCM_MAX;
+    void *cg = cgroup_current();
+    if (cgroup_charge_to(cg, SKB_TRUESIZE(skb), sock_stream_room(peer)) != 0) {
+        skb_free(skb);
+        return -EAGAIN;
+    }
+    skb->cg = cg;
+    for (int i = 0; i < nfiles; i++) skb->scm_files[i] = files[i];
+    skb->scm_nfiles = (uint8_t)nfiles;
+    unix_inflight_add(skb->scm_files, nfiles);
+
+    uint64_t f = spin_lock_irq(&peer->recv_lock);
+    skb->next = NULL;
+    if (peer->recv_tail) peer->recv_tail->next = skb;
+    else                 peer->recv_head = skb;
+    peer->recv_tail = skb;
+    process_t *w = peer->recv_waiter;
+    peer->recv_waiter = NULL;
+    spin_unlock_irq(&peer->recv_lock, f);
+    if (w) task_wake(w);
+    sock_notify(peer);   /* a poll()/epoll waiter hears it too, as for plain data */
+    return (int)len;
+}
+
+/* ── AF_UNIX garbage collection ──────────────────────────
+ * A socket passed into a receive queue that only passed sockets can reach is
+ * never read again: a socket sent through itself, or two sent through each
+ * other, then closed. Nothing would close them, nor the files waiting with
+ * them. This is Linux's unix_gc: every socket in flight whose file has no
+ * reference but its passed copies is a candidate. The copies that wait in
+ * candidates' own queues are taken off each candidate's count; one with copies
+ * left is held from outside, and so is all it carries, transitively. The
+ * candidates left are a closed loop: their queues are emptied, which closes
+ * what they carry and lets the loop go.
+ *
+ * In-flight counts change only under unix_gc_lock, as a file enters a queue
+ * (unix_send_scm) or leaves it (recvmsg, a dropped skb), so a candidate can not
+ * be received while the collector looks: it has no descriptor to read it by.
+ * Lock order: unix_gc_lock, then a socket's recv_lock. */
+static spinlock_t unix_gc_lock = SPINLOCK_INIT;
+static socket_t  *gc_inflight;    /* sockets with copies in flight */
+static uint32_t   gc_total;
+static int        gc_running;
+
+enum { GC_NONE, GC_CAND, GC_ALIVE };
+
+static socket_t *scm_unix_sock(void *file)
+{
+    vfs_file_t *f = file;
+    if (!f || !vfs_file_is_socket(f)) return NULL;
+    socket_t *s = f->inode->priv;
+    return s && s->domain == AF_UNIX ? s : NULL;
+}
+
+void unix_inflight_add(void **files, int n)
+{
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    for (int i = 0; i < n; i++) {
+        socket_t *s = scm_unix_sock(files[i]);
+        if (!s) continue;
+        if (!s->unix_inflight++) {
+            s->gc_prev = NULL;
+            s->gc_next = gc_inflight;
+            if (gc_inflight) gc_inflight->gc_prev = s;
+            gc_inflight = s;
+        }
+        s->gc_file = files[i];
+        gc_total++;
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+}
+
+void unix_inflight_del(void **files, int n)
+{
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    for (int i = 0; i < n; i++) {
+        socket_t *s = scm_unix_sock(files[i]);
+        if (!s || !s->unix_inflight) continue;
+        gc_total--;
+        if (--s->unix_inflight) continue;
+        if (s->gc_prev) s->gc_prev->gc_next = s->gc_next;
+        else            gc_inflight = s->gc_next;
+        if (s->gc_next) s->gc_next->gc_prev = s->gc_prev;
+        s->gc_next = s->gc_prev = NULL;
+        s->gc_state = GC_NONE;
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+}
+
+/* For each candidate whose copy waits in s's queue: take one off its count
+ * (dec), or, s being held, hold it too. Returns how many became held. */
+static int gc_scan_queue(socket_t *s, int dec)
+{
+    int held = 0;
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    for (skb_t *skb = s->recv_head; skb; skb = skb->next)
+        for (int i = 0; i < skb->scm_nfiles; i++) {
+            socket_t *c = scm_unix_sock(skb->scm_files[i]);
+            if (!c || c->gc_state != GC_CAND) continue;
+            if (dec) { if (c->gc_refs) c->gc_refs--; }
+            else if (!c->gc_refs++) held++;
+        }
+    spin_unlock_irq(&s->recv_lock, f);
+    return held;
+}
+
+void unix_gc(void)
+{
+    skb_t *hit = NULL;
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    if (!gc_total || gc_running) { spin_unlock_irq(&unix_gc_lock, f); return; }
+    gc_running = 1;
+    for (socket_t *s = gc_inflight; s; s = s->gc_next) {
+        vfs_file_t *file = s->gc_file;
+        s->gc_refs = s->unix_inflight;
+        s->gc_state = file->refcount == s->unix_inflight ? GC_CAND : GC_NONE;
+    }
+    for (socket_t *s = gc_inflight; s; s = s->gc_next)
+        if (s->gc_state == GC_CAND) gc_scan_queue(s, 1);
+    /* held from outside: whatever it carries is reachable through it */
+    for (int changed = 1; changed; ) {
+        changed = 0;
+        for (socket_t *s = gc_inflight; s; s = s->gc_next)
+            if (s->gc_state == GC_CAND && s->gc_refs) {
+                s->gc_state = GC_ALIVE;
+                gc_scan_queue(s, 0);
+                changed = 1;
+            }
+    }
+    for (socket_t *s = gc_inflight; s; s = s->gc_next) {
+        if (s->gc_state != GC_CAND) { s->gc_state = GC_NONE; continue; }
+        s->gc_state = GC_NONE;
+        uint64_t g = spin_lock_irq(&s->recv_lock);
+        skb_t *q = s->recv_head;
+        s->recv_head = s->recv_tail = NULL;
+        spin_unlock_irq(&s->recv_lock, g);
+        while (q) { skb_t *n = q->next; q->next = hit; hit = q; q = n; }
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+    /* closing what they carried frees the loop; that may run unix_gc again,
+     * which finds gc_running and leaves it to the next close */
+    while (hit) { skb_t *n = hit->next; skb_free(hit); hit = n; }
+    f = spin_lock_irq(&unix_gc_lock);
+    gc_running = 0;
+    spin_unlock_irq(&unix_gc_lock, f);
+}
+
+/* ── ICMP delivery to RAW sockets ───────────────────────── */
+
+/* ── AF_PACKET ───────────────────────────────────────────
+ * Every frame a device takes in is offered to the packet sockets of its
+ * namespace that ask for its ethertype (or ETH_P_ALL) on that interface (or
+ * any): SOCK_RAW gets the whole frame, SOCK_DGRAM what follows the Ethernet
+ * header. A socket with a PACKET_RX_RING gets them there (packet.c); one
+ * without that is not read drops after PK_QUEUE_MAX frames rather than growing
+ * without end. What the machine sends reaches the ETH_P_ALL taps too, marked
+ * PACKET_OUTGOING, as Linux's dev_queue_xmit_nit does (tcpdump shows both ways). */
+volatile uint32_t packet_socks;
+#define PK_QUEUE_MAX 256
+/* Matching sockets are gathered this many at a time under gsock_lock, then
+ * served with it dropped, batch after batch: every match gets the frame, however
+ * many there are (the 17th tcpdump or ping socket got nothing before). */
+#define PK_MATCH_MAX 16
+
+int net_dev_ifindex(struct netdev *dev)
+{
+    for (int i = 0; ; i++) {
+        netdev_t *d = net_dev_in(dev->net_ns, i);
+        if (!d) return 0;
+        if (d == dev) return i + 1;
+    }
+}
+
+static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame, uint16_t len,
+                         int outgoing)
+{
+    uint16_t skip = s->type == SOCK_DGRAM ? 14 : 0;
+    if (len <= skip || len - skip > SKB_DATA_MAX) return;
+    const uint8_t *dst = frame;
+    int bcast = dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff && dst[3] == 0xff && dst[4] == 0xff && dst[5] == 0xff;
+    uint8_t pkttype = outgoing ? 4 /* PACKET_OUTGOING */
+                    : bcast ? 1 : (dst[0] & 1) ? 2 : memcmp(dst, dev->mac, 6) == 0 ? 0 : 3;
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    uint32_t keep = packet_filter_run(s, dev, ifindex, frame, len, pkttype);
+    spin_unlock_irq(&s->recv_lock, f);
+    if (!keep) return;   /* the filter said no: not counted, as Linux */
+    if (packet_ring_put(s, dev, ifindex, frame, len, pkttype, keep)) return;
+    if (keep < (uint32_t)(len - skip)) len = (uint16_t)(skip + keep);   /* the filter's length */
+    /* PACKET_VNET_HDR: a zeroed struct virtio_net_hdr first (no offloads, the
+     * checksum not checked), as Linux's packet_rcv_vnet for a plain frame */
+    uint16_t vh = s->pk_vnet_hdr ? 10 : 0;
+    if (len - skip + vh > SKB_DATA_MAX) return;
+    f = spin_lock_irq(&s->recv_lock);
+    int n = 0;
+    for (skb_t *q = s->recv_head; q && n < PK_QUEUE_MAX; q = q->next) n++;
+    s->pk_packets++;
+    if (n >= PK_QUEUE_MAX) s->pk_drops++;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (n >= PK_QUEUE_MAX) return;
+    skb_t *skb = skb_alloc();
+    if (!skb) return;
+    memset(skb->data, 0, vh);
+    memcpy(skb->data + vh, frame + skip, len - skip);
+    skb->len = (uint16_t)(len - skip + vh);
+    memcpy(&skb->ll_proto, frame + 12, 2);
+    memcpy(skb->ll_src, frame + 6, 6);
+    skb->ll_ifindex = ifindex;
+    skb->ll_loop = dev == &dev->net_ns->lo;
+    skb->ll_pkttype = pkttype;
+    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
+    sock_queue_skb(s, skb);
+}
+
+static void packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len, int outgoing)
+{
+    if (len < 14 || !packet_socks) return;
+    uint16_t type;
+    memcpy(&type, frame + 12, 2);
+    socket_t *m[PK_MATCH_MAX];
+    int ifindex = -1;
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->domain != AF_PACKET || s->net_ns != dev->net_ns) continue;
+            if (s->pk_proto != htons(0x0003) && (outgoing || s->pk_proto != type)) continue;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        if (n && ifindex < 0) ifindex = net_dev_ifindex(dev);
+        for (int i = 0; i < n; i++) {
+            if (!m[i]->pk_ifindex || m[i]->pk_ifindex == ifindex)
+                packet_queue(m[i], dev, ifindex, frame, len, outgoing);
+            sock_put(m[i]);
+        }
+    }
+}
+
+void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
+{
+    packet_deliver(dev, frame, len, 0);
+}
+
+void sock_packet_deliver_out(struct netdev *dev, const uint8_t *frame, uint16_t len)
+{
+    packet_deliver(dev, frame, len, 1);
+}
+
+/* One echo reply into one ICMP socket: a raw one gets an IP header in front
+ * (Linux's raw ICMP sockets read it), a ping socket the ICMP message only. */
+static void icmp_queue(socket_t *s, uint32_t src_ip, const void *data, uint16_t len)
+{
+    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;
+    skb_t *skb = skb_alloc();
+    if (!skb) return;
+    uint16_t total;
+    if (s->type == SOCK_RAW) {
+        memset(skb->data, 0, 20);
+        skb->data[0] = 0x45;   /* ver=4, ihl=5 */
+        skb->data[8] = 64;     /* TTL */
+        uint32_t src_net = htonl(src_ip);
+        memcpy(skb->data + 12, &src_net, 4);
+        if ((int)len > SKB_DATA_MAX - 20) len = (uint16_t)(SKB_DATA_MAX - 20);
+        memcpy(skb->data + 20, data, len);
+        total = (uint16_t)(20 + len);
+    } else {
+        memcpy(skb->data, data, len);
+        total = len;
+    }
+    skb->len = total;
+    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
+    sock_queue_dgram(s, skb);
+}
+
+/* An echo reply, as Linux hands it out: a copy to every raw ICMP socket, and
+ * to the ping socket whose identifier (its port) the reply carries. */
+void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *data, uint16_t len)
+{
+    uint16_t id = 0;
+    if (len >= 8) id = (uint16_t)(((const uint8_t *)data)[4] << 8 | ((const uint8_t *)data)[5]);
+    socket_t *m[PK_MATCH_MAX];
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {   /* in batches, as above */
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->net_ns != ns || s->proto != 1 /* IPPROTO_ICMP */) continue;
+            if (s->domain != AF_INET) continue;
+            if (s->type == SOCK_DGRAM ? s->local_port != id : s->type != SOCK_RAW) continue;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) {
+            icmp_queue(m[i], src_ip, data, len);
+            sock_put(m[i]);
+        }
+    }
+}
+
+/* Does raw ICMPv6 socket s take a message of this type that dev took in from
+ * src to dst? As Linux's raw socket lookup: one bound to a device only that
+ * device's, one bound to an address only what is sent to it (or to a group),
+ * one connected only its peer's; then its ICMP6_FILTER. Under gsock_lock. */
+static int icmp6_raw_takes(const socket_t *s, netdev_t *dev, const in6_addr_t *src,
+                           const in6_addr_t *dst, uint8_t type)
+{
+    if (s->domain != AF_INET6 || s->type != SOCK_RAW || s->proto != IPPROTO_ICMPV6) return 0;
+    if (s->bound_dev && s->bound_dev != dev) return 0;
+    if (!in6_is_unspec(&s->local_ip6) && !in6_eq(&s->local_ip6, dst) && !in6_is_mcast(dst)) return 0;
+    if (!in6_is_unspec(&s->remote_ip6) && !in6_eq(&s->remote_ip6, src)) return 0;
+    return !(s->icmp6_filt[type >> 5] & (1u << (type & 31)));
+}
+
+static void icmp6_queue(socket_t *s, int ifindex, const in6_addr_t *src, const in6_addr_t *dst,
+                        uint8_t hops, const void *data, uint32_t len)
+{
+    skb_t *skb = skb_alloc_big(len);
+    if (!skb) return;
+    memcpy(skb->data, data, len);   /* the ICMPv6 message, no IPv6 header */
+    skb->len = (uint16_t)len;
+    skb->src_ip6 = *src;
+    skb->src_port = 0;
+    skb->dst_ip6 = *dst;
+    skb->hop_limit = hops;
+    skb->ll_ifindex = ifindex;
+    skb->ip6_info = 1;
+    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
+    sock_queue_dgram(s, skb);
+}
+
+/* Every ICMPv6 message is offered to every raw ICMPv6 socket of the
+ * namespace that takes it (RFC 3542 3.1), whether or not the kernel acts on
+ * it too: router discovery in NetworkManager (libndp) reads advertisements
+ * this way. An echo reply also goes to the first ping socket, as before. */
+void sock_icmp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst, uint8_t hops,
+                        const void *data, uint32_t len)
+{
+    if (len < 1 || len > 0xffff) return;
+    uint8_t type = ((const uint8_t *)data)[0];
+    int ping_done = type != ICMP6_ECHO_REPLY;
+    int ifindex = net_ifindex(dev);
+    socket_t *m[PK_MATCH_MAX];
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {   /* in batches, as above */
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->net_ns != dev->net_ns) continue;
+            int ping = !ping_done && s->domain == AF_INET6 && s->type == SOCK_DGRAM &&
+                       s->proto == IPPROTO_ICMPV6;
+            if (!ping && !icmp6_raw_takes(s, dev, src, dst, type)) continue;
+            if (ping) ping_done = 1;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) {
+            icmp6_queue(m[i], ifindex, src, dst, hops, data, len);
+            sock_put(m[i]);
+        }
+    }
+}
+
+int sock_mc6_joined(struct net_namespace *ns, int ifindex, const in6_addr_t *group)
+{
+    int hit = 0;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap && !hit; i++) {
+        socket_t *s = gsock[i];
+        if (!s || s->net_ns != ns) continue;
+        for (uint32_t j = 0; j < s->mc6_n && !hit; j++)
+            hit = in6_eq(&s->mc6[j].addr, group) && (!s->mc6[j].ifindex || s->mc6[j].ifindex == ifindex);
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    return hit;
+}
+
+/* ── UDP delivery ────────────────────────────────────────── */
+
+/* dev, dst and hops: where it came in, for IPV6_PKTINFO and IPV6_HOPLIMIT
+ * (RFC 3542 6). avahi asserts it gets IPV6_PKTINFO on every mDNS datagram,
+ * and aborted on REaOS when the UDP path gave none. */
+void sock_udp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst,
+                       uint8_t hops, uint16_t src_port, uint16_t dst_port,
+                       const void *data, uint16_t len)
+{
+    struct net_namespace *ns = dev->net_ns;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    socket_t *found = NULL;
+    for (int i = 0; i < gsock_cap; i++) {
+        socket_t *s = gsock[i];
+        if (!s) continue;
+        if (s->net_ns != ns) continue;
+        if (s->domain != AF_INET6 || s->type != SOCK_DGRAM) continue;
+        if (s->local_port != dst_port) continue;
+        found = s;
+        sock_hold(s);
+        break;
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    if (!found) return;
+
+    skb_t *skb = skb_alloc_big(len);
+    if (!skb) { sock_put(found); return; }
+    memcpy(skb->data, data, len);
+    skb->len      = len;
+    skb->src_ip6  = *src;
+    skb->src_port = src_port;
+    skb->dst_ip6  = *dst;
+    skb->hop_limit = hops;
+    skb->ll_ifindex = net_ifindex(dev);
+    skb->ip6_info = 1;
+
+    if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
+    sock_queue_dgram(found, skb);
+    sock_put(found);
+}
+
+void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_port,
+                      uint16_t dst_port, const void *data, uint16_t len)
+{
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    socket_t *found = NULL;
+    for (int i = 0; i < gsock_cap; i++) {
+        socket_t *s = gsock[i];
+        if (!s) continue;
+        if (s->net_ns != ns) continue;
+        if (s->type != SOCK_DGRAM || s->domain == AF_NETLINK) continue;
+        if (s->local_port != dst_port) continue;
+        found = s;
+        sock_hold(s);
+        break;
+    }
+    spin_unlock_irq(&gsock_lock, f);
+
+    if (!found) return;
+
+    if (found->filter) {   /* SO_ATTACH_FILTER: kernel/net/packet.c */
+        uint64_t lf = spin_lock_irq(&found->recv_lock);
+        uint32_t keep = udp_filter_run(found, src_port, dst_port, (const uint8_t *)data, len);
+        spin_unlock_irq(&found->recv_lock, lf);
+        if (keep == UDP_FILTER_DROP) { sock_put(found); return; }
+        len = (uint16_t)keep;
+    }
+    skb_t *skb = skb_alloc_big(len);
+    if (!skb) { sock_put(found); return; }
+    memcpy(skb->data, data, len);
+    skb->len = len;
+    skb->src_ip   = src_ip;
+    skb->src_port = src_port;
+
+    if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
+    sock_queue_dgram(found, skb);
+    sock_put(found);
+}

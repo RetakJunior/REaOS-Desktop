@@ -1,0 +1,314 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/kstat.h>
+#include <kernel/board.h>
+#include <kernel/ksyms.h>
+#include <kernel/hal.h>
+#include <asm/context.h>
+#include <asm/gdt.h>
+#include <asm/idt.h>
+#include <kernel/kprintf.h>
+#include <kernel/mm/vm.h>
+#include <kernel/proc.h>
+#include <kernel/rseq.h>
+#include <kernel/extable.h>
+#include <kernel/ptrace.h>
+#include <kernel/syscall.h>
+#include <kernel/sync.h>
+#include <kernel/time.h>
+#include <kernel/irq.h>
+#include <kernel/watchdog.h>
+#include <asm/nmi_watchdog.h>
+
+void exceptions_init(void)
+{
+	gdt_init(0);
+	idt_init();
+}
+
+static const char *exc_name(uint64_t vec)
+{
+	static const char *names[] = {
+		"divide error", "debug", "NMI", "breakpoint",
+		"overflow", "bound range", "invalid opcode", "device not available",
+		"double fault", "coprocessor segment", "invalid TSS", "segment not present",
+		"stack fault", "general protection", "page fault", "(reserved)",
+		"x87 error", "alignment check", "machine check", "SIMD error",
+	};
+	if (vec < 20) return names[vec];
+	return "unknown";
+}
+
+static uint64_t read_cr2(void)
+{
+	uint64_t v;
+	__asm__ volatile("mov %%cr2, %0" : "=r"(v));
+	return v;
+}
+
+void exc_dispatch(arch_context_t *ctx)
+{
+	if (ctx->vector == 2) kstat_inc(KSTAT_NMI);
+	/* the hard lockup detector's NMI; any other NMI is reported as before */
+	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
+	if (ctx->vector == 2 && arch_cpu_probe_nmi(ctx)) return;
+
+	if ((ctx->cs & 3) == 3) {
+		process_t *cur = task_current();
+		if (cur) cur->uctx = ctx;
+	}
+
+	int fault_bus = 0;   /* the page fault was past a file's end: SIGBUS */
+	if (ctx->vector == 14) {
+		uint64_t cr2 = read_cr2();
+		int is_write = (ctx->error_code & (1 << 1)) != 0;
+		int is_present = (ctx->error_code & (1 << 0)) != 0;
+		/* Handle both translation faults (not present) and permission faults (COW) */
+		if (!is_present || is_write) {
+			uint64_t ft0 = slowsys_on > 0 ? slowsys_ns() : 0;
+			{	/* the kernel touched user memory with a spinlock held: the fault
+				 * may sleep or shoot TLBs, which that lock forbids. Name the place. */
+				static int told;
+				if (!(ctx->cs & 3) && spin_held_count() > 0 && !pagefault_disabled() && told < 5) {
+					told++;
+					uint64_t off = 0;
+					const char *sym = ksym_lookup(ctx->rip, &off);
+					kprintf(KERN_ERR "fault: user page %p touched under a spinlock at %s+0x%lx\n",
+					        (void *)cr2, sym ? sym : "?", (unsigned long)off);
+					spin_dump_held();
+				}
+			}
+			int fr = vm_handle_fault_irq(cr2, is_write, (ctx->rflags & 0x200) != 0);   /* IF */
+			fault_bus = fr == VM_FAULT_SIGBUS;
+			if (ft0) { process_t *fc = task_current(); if (fc) { fc->ss_faults++; fc->ss_fault_ns += slowsys_ns() - ft0; } }
+			if (fr == 0) {
+				ptrace_apply_singlestep(ctx);
+				/* a fault that slept (disk, swap) switched the task out: an rseq
+				 * critical section it was in restarts, as Linux does; a bad area's
+				 * forced SIGSEGV goes out before user mode */
+				if ((ctx->cs & 3) == 3 && rseq_user_return(ctx, task_current())) signal_dispatch(ctx);
+				return;
+			}
+		}
+	}
+
+	/* Debug traps: single-step (#DB) or breakpoint (#BP, int3). A traced ring-3
+	 * process reports a SIGTRAP stop; a stray #DB just resumes (don't panic).
+	 * TF is re-armed by ptrace_apply_singlestep on the way back to user. */
+	if (ctx->vector == 1) {
+		if ((ctx->cs & 3) == 3) ptrace_trap(2 /* TRAP_TRACE */);
+		ptrace_apply_singlestep(ctx);
+		return;
+	}
+	if (ctx->vector == 3 && (ctx->cs & 3) == 3) {
+		if (ptrace_trap(0x80 /* SI_KERNEL: int3 */)) { ptrace_apply_singlestep(ctx); return; }
+	}
+
+	/* Ring-3 fault: the program's signal, which is the end of it without a handler */
+	if ((ctx->cs & 3) == 3) {
+		process_t *p = task_current();
+		int sig = SIGSEGV, code = 0x80 /* SI_KERNEL */;
+		uint64_t addr = 0;
+		switch (ctx->vector) {
+		case 0:  sig = SIGFPE;  code = 1 /* FPE_INTDIV */;  addr = ctx->rip; break;
+		case 3:  sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = ctx->rip; break;
+		case 6:  sig = SIGILL;  code = 2 /* ILL_ILLOPN */;  addr = ctx->rip; break;
+		case 14: addr = read_cr2();
+		         code = (ctx->error_code & 1) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+		         if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }   /* past a file's end */
+		         break;
+		case 16: case 19:
+		         sig = SIGFPE;  code = 7 /* FPE_FLTINV */;  addr = ctx->rip; break;
+		case 17: sig = SIGBUS;  code = 1 /* BUS_ADRALN */;  addr = ctx->rip; break;
+		default: break;
+		}
+		if (task_fault_fatal(sig)) {
+			kprintf(KERN_WARN "fault: %s pid=%d (%s) rip=0x%llx vec=%d err=0x%llx\n",
+			        sig_fault_label(sig), (int)p->pid, p->name, ctx->rip, (int)ctx->vector, ctx->error_code);
+			if (ctx->vector == 14)
+				kprintf(KERN_WARN "fault: cr2=0x%llx\n", addr);
+			kprintf(KERN_WARN "fault: rax=0x%llx rbx=0x%llx rbp=0x%llx rsp=0x%llx\n",
+			        ctx->rax, ctx->rbx, ctx->rbp, ctx->rsp);
+			kprintf(KERN_WARN "fault: rdi=0x%llx rsi=0x%llx rdx=0x%llx rcx=0x%llx\n",
+			        ctx->rdi, ctx->rsi, ctx->rdx, ctx->rcx);
+		}
+		task_force_fault(ctx, sig, code, addr, ctx->error_code, ctx->vector);
+		return;
+	}
+
+	unsigned long fixup = search_extable(ctx->rip);
+	if (fixup) {
+		ctx->rip = fixup;
+		return;
+	}
+
+	panic_report(exc_name(ctx->vector), ctx);
+}
+
+/* ---- sampling profiler: where the CPUs are, at every timer interrupt ----
+ * /dev/prof: write 1 to start (the buffer empties), 0 to stop, read the samples:
+ * 24 bytes each: rip, caller, pid, cpu. For finding what eats a live machine. */
+#include <kernel/fs/devfs.h>
+#include <kernel/proc.h>
+#include <kernel/vfs.h>
+#include <asm/cpu.h>
+#define PROF_N (1U << 16)
+typedef struct { uint64_t rip, caller; uint32_t pid; uint32_t cpu; } prof_t;
+static prof_t prof_buf[PROF_N];
+static volatile uint32_t prof_n;
+static volatile int prof_on;
+
+/* Does [a, a+n) lie on a stack this CPU may be running on: the current task's
+ * (its kstack up to the top the switch set) or this CPU's IRQ stack? Frame
+ * pointers read from an interrupted context are data: a kernel thread's first
+ * rbp, or one asm reused, points anywhere, and one slot past a stack's top is
+ * its guard page (prof_sample read it and panicked, 11-30). */
+static int on_this_stack(uint64_t a, uint64_t n)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	process_t *p = task_current();
+	if (a & 7) return 0;
+	uint64_t lo = p && p->kstack ? (uint64_t)p->kstack : 0, hi = (uint64_t)c->kstack_top;
+	if (lo && a >= lo && a + n <= hi && a + n > a) return 1;
+	hi = (uint64_t)c->irq_stack; lo = hi - KSTACK_SIZE;
+	return c->irq_stack && a >= lo && a + n <= hi && a + n > a;
+}
+
+/* Soft lockup: a task that has held a CPU in the kernel for seconds without once
+ * switching starves everything queued behind it (the kernel is not preemptible).
+ * Say where it is, from the interrupted frame, every 5 s while it lasts. */
+static void softlockup_check(arch_context_t *ctx)
+{
+	static struct { process_t *p; uint64_t sw, since, told; } st[64];
+	cpu_context_t *c = arch_get_cpu_ctx();
+	process_t *p = task_current();
+	int i = (int)c->cpu_id & 63;
+	if (!p || !p->pid || (ctx->cs & 3)) { st[i].p = NULL; return; }
+	if (st[i].p != p || st[i].sw != p->hung_switches) {
+		st[i].p = p; st[i].sw = p->hung_switches; st[i].since = kernel_ticks; st[i].told = 0;
+		return;
+	}
+	uint64_t held = kernel_ticks - st[i].since;
+	if (held < 5 * TIMER_HZ || held - st[i].told < 5 * TIMER_HZ) return;
+	st[i].told = held;
+	uint64_t r1 = 0, r2 = 0, fp = ctx->rbp;
+	if (on_this_stack(fp, 16)) {
+		r1 = ((uint64_t *)fp)[1];
+		uint64_t f2 = ((uint64_t *)fp)[0];
+		if (f2 > fp && on_this_stack(f2, 16)) r2 = ((uint64_t *)f2)[1];
+	}
+	kprintf(KERN_ERR "softlockup: cpu%d pid %d (%s) in the kernel for %lu s at %p <- %p <- %p\n",
+	        i, (int)p->pid, p->name, (unsigned long)(held / TIMER_HZ), (void *)ctx->rip, (void *)r1, (void *)r2);
+}
+
+void prof_sample(arch_context_t *ctx)
+{
+	nmi_watchdog_tick((int)arch_get_cpu_ctx()->cpu_id);
+	softlockup_check(ctx);
+	if (!prof_on) return;
+	uint32_t i = __sync_fetch_and_add(&prof_n, 1);
+	if (i >= PROF_N) { prof_on = 0; return; }
+	process_t *p = task_current();
+	/* In the kernel the top of stack is usually who called: the leaves that sample
+	 * most (irq_restore) say nothing by themselves. */
+	uint64_t caller = 0;
+	if (!(ctx->cs & 3)) {
+		/* the frame chain names who called even when the top of stack is data;
+		 * only followed when it stays on this stack, asm may use rbp otherwise */
+		if (on_this_stack(ctx->rsp, 8)) caller = *(uint64_t *)ctx->rsp;
+		/* irq_restore: the tick waited behind its popf and lands on the epilogue,
+		 * pop %rbp (the return address one slot up) or ret (on top): the caller
+		 * is whose IRQs-off stretch it was, not irq_restore itself */
+		uint8_t op = *(const uint8_t *)ctx->rip;
+		if (ctx->rip - (uint64_t)irq_restore < 64 && (op == 0x5d || op == 0xc3)) {
+			if (on_this_stack(ctx->rsp, 16)) caller = *(uint64_t *)(ctx->rsp + (op == 0x5d ? 8 : 0));
+		} else if (ctx->rbp > ctx->rsp && on_this_stack(ctx->rbp, 16))
+			caller = *(uint64_t *)(ctx->rbp + 8);
+	}
+	prof_buf[i] = (prof_t){ctx->rip, caller, p ? (uint32_t)p->pid : 0, (uint32_t)arch_get_cpu_ctx()->cpu_id};
+}
+
+static ssize_t prof_read(vfs_file_t *f, void *buf, size_t len)
+{
+	size_t have = (size_t)prof_n * sizeof(prof_t);
+	if (have > sizeof prof_buf) have = sizeof prof_buf;
+	if ((size_t)f->pos >= have) return 0;
+	if (len > have - (size_t)f->pos) len = have - (size_t)f->pos;
+	if (fop_copy_to(buf, (uint8_t *)prof_buf + f->pos, len)) return -14;
+	f->pos += (off_t)len;
+	return (ssize_t)len;
+}
+
+static ssize_t prof_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	(void)f;
+	char c = 0;
+	if (len && fop_copy_from(&c, buf, 1)) return -14;
+	/* '1' starts, '0' stops; anything else (the newline of echo, written apart) leaves it */
+	if (c == '1') { prof_n = 0; prof_on = 1; } else if (c == '0') prof_on = 0;
+	return (ssize_t)len;
+}
+
+static vfs_fops_t prof_fops = { .read = prof_read, .write = prof_write };
+
+void prof_init(void)
+{
+	nmi_watchdog_probe();   /* shares the timer interrupt with the profiler */
+	devfs_register_device("prof", S_IFCHR | 0600, 0x0F05, &prof_fops);
+}
+
+/* ── panic screen: what a fault looks like here ─────────────────────────── */
+static uint64_t panic_cr2, panic_cr3;
+
+void arch_panic_snapshot(void)
+{
+	__asm__ volatile("mov %%cr2,%0" : "=r"(panic_cr2));
+	__asm__ volatile("mov %%cr3,%0" : "=r"(panic_cr3));
+}
+
+/* Page fault: what kind of access, at which address, from which mode. */
+void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
+{
+    uint64_t cr2 = panic_cr2;
+    /* a double fault after a push into a stack's guard page (kstack.c): the
+     * page fault could not push its frame on the stack that ran off its base */
+    if (ctx && ctx->vector == 8 && x86_kstack_guard_hit(cr2)) {
+        process_t *p = task_current();
+        kprintf("  fault   kernel stack overflow: a push at 0x%016llx hit the guard page below the stack of pid %d (%s)\n",
+                cr2, p ? (int)p->pid : -1, p ? p->name : "?");
+    }
+    if (ctx && ctx->vector == 14) {
+        kprintf("  fault   %s %s at 0x%016llx in %s mode\n",
+                (ctx->error_code & 2)  ? "write" : (ctx->error_code & 16 ? "exec" : "read"),
+                (ctx->error_code & 1)  ? "(protection)" : "(not present)",
+                cr2, (ctx->error_code & 4) ? "user" : "kernel");
+        panic_fault_detail(cr2, sp, (ctx->error_code & 2) != 0,
+                           (ctx->error_code & 1) != 0, (ctx->error_code & 16) != 0,
+                           compact, tiny);
+    }
+}
+
+void arch_panic_registers(arch_context_t *ctx, int tiny)
+{
+    uint64_t cr2 = panic_cr2, cr3 = panic_cr3;
+    kprintf("    RIP %016llx RSP %016llx RFL %08llx CS %llx ERR %llx\n", ctx->rip, ctx->rsp, ctx->rflags, ctx->cs, ctx->error_code);
+    if (!tiny) {
+        kprintf("    RAX %016llx RBX %016llx RCX %016llx RDX %016llx\n", ctx->rax, ctx->rbx, ctx->rcx, ctx->rdx);
+        kprintf("    RSI %016llx RDI %016llx RBP %016llx\n", ctx->rsi, ctx->rdi, ctx->rbp);
+        kprintf("    R8  %016llx R9  %016llx R10 %016llx R11 %016llx\n", ctx->r8, ctx->r9, ctx->r10, ctx->r11);
+        kprintf("    R12 %016llx R13 %016llx R14 %016llx R15 %016llx\n", ctx->r12, ctx->r13, ctx->r14, ctx->r15);
+        kprintf("    CR2 %016llx CR3 %016llx\n", cr2, cr3);
+    }
+}
+
+/* reaos.wdtest=stack: the page fault this push takes cannot push its own frame
+ * onto page 0, so the CPU raises a double fault, which runs on its IST stack
+ * (gdt.c) and panics. Without the IST the double fault faulted too: a triple
+ * fault, a reset, and nothing said. */
+void arch_wdtest_bad_stack(void)
+{
+	__asm__ volatile("mov $0x1000, %%rsp\n\tpushq $0" ::: "memory");
+	for (;;) ;
+}

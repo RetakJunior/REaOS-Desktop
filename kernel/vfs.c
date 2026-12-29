@@ -1,0 +1,6681 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/pathbuf.h>
+#include <kernel/hal.h>
+#include <kernel/vfs.h>
+#include <kernel/proc.h>
+#include <kernel/config.h>
+#include <kernel/cmdline.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
+#include <kernel/landlock.h>
+#include <kernel/sync.h>
+#include <kernel/lib/string.h>
+#include <kernel/kprintf.h>
+#include <kernel/nsproxy.h>
+#include <kernel/block.h>
+#include <kernel/fs/ramfs.h>
+#include <kernel/fs/procfs.h>
+#include <kernel/fs/devfs.h>
+#include <kernel/fs/tmpfs.h>
+#include <kernel/fs/overlay.h>
+#include <kernel/fs/ext2.h>
+#include <kernel/cgroup.h>
+#include <kernel/errno.h>
+#include <kernel/fscred.h>
+#include <kernel/capabilities.h>
+#include <kernel/time.h>
+#include <kernel/rlimit.h>
+#include <kernel/mm/filecopy.h>
+#include <kernel/mnt_prop.h>
+#include <kernel/user_namespace.h>
+
+static vfs_dentry_t *root_dentry = NULL;
+static vfs_mount_t *boot_mounts;   /* the boot ramfs's table, kept after vfs_mount_root */
+static vfs_dentry_t *follow_mounts(vfs_dentry_t *d);
+static vfs_mount_t *mount_on(mnt_namespace_t *ns, vfs_dentry_t *d);
+static vfs_dentry_t *my_root(void);
+
+vfs_inotify_fn_t vfs_inotify_hook = NULL;
+volatile int vfs_inotify_users;
+uint32_t vfs_inotify_cookie;
+#define IN_ACCESS        0x00000001u
+#define IN_MODIFY        0x00000002u
+#define IN_ATTRIB        0x00000004u
+#define IN_CLOSE_WRITE   0x00000008u
+#define IN_CLOSE_NOWRITE 0x00000010u
+#define IN_OPEN          0x00000020u
+#define IN_MOVE_SELF     0x00000800u
+#define IN_DELETE_SELF   0x00000400u
+#define IN_ISDIR         0x40000000u
+
+static spinlock_t vfs_lock = SPINLOCK_INIT;
+static int dentry_count = 0;
+/* Bumped under vfs_lock by every unlink and rename once the filesystem has
+ * taken the name away. A lookup runs unlocked: if this moved meanwhile, what
+ * it found may be a name that is gone, and caching it would leave a dentry for
+ * it, one that outlives the inode once the file loses its last name (Linux
+ * keeps the directory locked across lookup, rename and unlink instead). */
+static uint32_t dentry_names_seq;
+static int dentry_max_val = DENTRY_MAX;
+
+int vfs_dentry_count(void) { return dentry_count; }
+
+/* The dentry cache's share of the heap, /proc/meminfo SReclaimable: each
+ * cached dentry with the inode it names, as Linux counts its dentry and inode
+ * slabs (a reclaimable cache whether or not an entry is in use). An estimate
+ * in that a hard link shares an inode and a negative dentry has none; what
+ * drop_caches=2 gives back is this, less the entries still held. */
+uint64_t vfs_dcache_bytes(void)
+{
+	return (uint64_t)dentry_count * (kmalloc_footprint(sizeof(vfs_dentry_t)) + kmalloc_footprint(sizeof(vfs_inode_t)));
+}
+
+/* ── extended attributes (generic per-inode key/value list) ── */
+
+typedef struct vfs_xattr {
+	struct vfs_xattr *next;
+	char             *name;
+	void             *value;
+	size_t            len;
+} vfs_xattr_t;
+
+static spinlock_t xattr_lock = SPINLOCK_INIT;
+
+void vfs_inode_free_xattrs(vfs_inode_t *in)
+{
+	if (!in) return;
+	vfs_xattr_t *x = in->xattrs;
+	in->xattrs = NULL;
+	while (x) {
+		vfs_xattr_t *n = x->next;
+		kfree(x->name);
+		if (x->value) kfree(x->value);
+		kfree(x);
+		x = n;
+	}
+}
+
+int vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
+{
+	if (!in || !name || !name[0]) return -EINVAL;
+	uint64_t f = spin_lock_irq(&xattr_lock);
+	vfs_xattr_t *x = in->xattrs, *prev = NULL;
+	while (x) { if (strcmp(x->name, name) == 0) break; prev = x; x = x->next; }
+	(void)prev;
+	if (x) {
+		if (flags & XATTR_CREATE) { spin_unlock_irq(&xattr_lock, f); return -EEXIST; }
+		void *nv = len ? kmalloc(len) : NULL;
+		if (len && !nv) { spin_unlock_irq(&xattr_lock, f); return -ENOMEM; }
+		if (len) memcpy(nv, val, len);
+		if (x->value) kfree(x->value);
+		x->value = nv; x->len = len;
+		spin_unlock_irq(&xattr_lock, f);
+		return 0;
+	}
+	if (flags & XATTR_REPLACE) { spin_unlock_irq(&xattr_lock, f); return -ENODATA; }
+	vfs_xattr_t *nx = kmalloc(sizeof(*nx));
+	if (!nx) { spin_unlock_irq(&xattr_lock, f); return -ENOMEM; }
+	size_t nlen = strlen(name);
+	nx->name = kmalloc(nlen + 1);
+	nx->value = len ? kmalloc(len) : NULL;
+	if (!nx->name || (len && !nx->value)) {
+		if (nx->name) kfree(nx->name);
+		if (nx->value) kfree(nx->value);
+		kfree(nx);
+		spin_unlock_irq(&xattr_lock, f);
+		return -ENOMEM;
+	}
+	memcpy(nx->name, name, nlen + 1);
+	if (len) memcpy(nx->value, val, len);
+	nx->len = len;
+	nx->next = in->xattrs;
+	in->xattrs = nx;
+	spin_unlock_irq(&xattr_lock, f);
+	return 0;
+}
+
+ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size)
+{
+	if (!in || !name) return -EINVAL;
+	uint64_t f = spin_lock_irq(&xattr_lock);
+	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) {
+		if (strcmp(x->name, name) != 0) continue;
+		ssize_t r = (ssize_t)x->len;
+		if (size == 0) { spin_unlock_irq(&xattr_lock, f); return r; }
+		if (size < x->len) { spin_unlock_irq(&xattr_lock, f); return -ERANGE; }
+		if (x->len) memcpy(val, x->value, x->len);
+		spin_unlock_irq(&xattr_lock, f);
+		return r;
+	}
+	spin_unlock_irq(&xattr_lock, f);
+	return -ENODATA;
+}
+
+/* trusted.* names are listed only to CAP_SYS_ADMIN, as Linux simple_xattr_list */
+ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size)
+{
+	if (!in) return -EINVAL;
+	process_t *p = task_current();
+	int trusted = !p || capable_task(p, CAP_SYS_ADMIN);
+#define XATTR_HIDDEN(x) (!trusted && !strncmp((x)->name, "trusted.", 8))
+	uint64_t f = spin_lock_irq(&xattr_lock);
+	size_t total = 0;
+	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) if (!XATTR_HIDDEN(x)) total += strlen(x->name) + 1;
+	if (size == 0) { spin_unlock_irq(&xattr_lock, f); return (ssize_t)total; }
+	if (size < total) { spin_unlock_irq(&xattr_lock, f); return -ERANGE; }
+	size_t off = 0;
+	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) {
+		if (XATTR_HIDDEN(x)) continue;
+		size_t l = strlen(x->name) + 1;
+		memcpy(list + off, x->name, l);
+		off += l;
+	}
+	spin_unlock_irq(&xattr_lock, f);
+	return (ssize_t)total;
+#undef XATTR_HIDDEN
+}
+
+int vfs_inode_removexattr(vfs_inode_t *in, const char *name)
+{
+	if (!in || !name) return -EINVAL;
+	uint64_t f = spin_lock_irq(&xattr_lock);
+	vfs_xattr_t *x = in->xattrs, *prev = NULL;
+	while (x) {
+		if (strcmp(x->name, name) == 0) {
+			if (prev) prev->next = x->next; else in->xattrs = x->next;
+			kfree(x->name);
+			if (x->value) kfree(x->value);
+			kfree(x);
+			spin_unlock_irq(&xattr_lock, f);
+			return 0;
+		}
+		prev = x; x = x->next;
+	}
+	spin_unlock_irq(&xattr_lock, f);
+	return -ENODATA;
+}
+
+/* Free an in-core inode no dentry, pipe or static table owns. A filesystem
+ * that tracks its copies hears of it through iops->release, so this is the one
+ * way to free a lookup's result. */
+static void volatile_forget(vfs_inode_t *in);
+void vfs_inode_free(vfs_inode_t *in)
+{
+	if (!in || in->cached || in->static_inode) return; /* cached=1: owned by dentry tree, pipe, or static */
+	volatile_forget(in);           /* freed by hand: not again at syscall exit */
+	/* An inode whose own private pointer is no heap block, though it says it
+	 * owns it: in is not an inode any more (freed, its memory someone else's).
+	 * Report who freed it and leave it alone rather than free foreign memory. */
+	if (in->priv && !in->priv_static && !kmem_is_block(in->priv)) {
+		void *by[3] = { 0, 0, 0 };
+		int known = kmem_last_free(in, by);
+		kprintf(KERN_ERR "vfs: inode %p freed again from %p %p; its priv %p is no heap block. "
+		        "Freed before%s by %p %p %p\n", in, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1),
+		        in->priv, known ? "" : " (not in the ring)", by[0], by[1], by[2]);
+		return;
+	}
+	if (in->iops && in->iops->release) in->iops->release(in);
+	vfs_inode_free_xattrs(in);
+	if (in->priv && !in->priv_static) kfree(in->priv);
+	kfree(in);
+}
+
+/* ── deferred frees ──────────────────────────────────────────
+ * A walk returns dentry and inode pointers it holds no reference on, and its
+ * caller goes on using them while unlink on another CPU can drop the last name.
+ * So a dentry or a nameless inode leaves only when every syscall that had walked a
+ * path by then has finished. Each of those registers in the current generation.
+ * What is retired waits in new, moves to old when the previous generation has
+ * drained, and goes when the one after it has: two tasks taking turns in a walk
+ * cannot hold it up, as they could with a single count. */
+typedef struct { vfs_inode_t *in; vfs_dentry_t *de; vfs_deferred_t *call; vfs_inode_t *fr; } grave_t;
+
+static spinlock_t grave_lock = SPINLOCK_INIT;
+
+/* Where an open directory stands: its dentry (held, see dentry_hold) and the
+ * mounts the walk that opened it came in through, innermost last, so that ".."
+ * and its path leave a bind the way they entered (walk_t.mnt). A directory the
+ * cache does not keep (procfs /proc/PID) has no dentry: it keeps instead the
+ * dentry its f->path starts from (held too), the root it was opened under. */
+#define WALK_MNT_MAX 16
+#define WALK_VSTACK  16   /* volatile directories a walk keeps above it */
+/* id: the mount's mnt_id. ctx: a bind of a tree into another place (not onto
+ * itself): mounts made through it belong to it (vfs_mount_t.under_id). */
+typedef struct { vfs_dentry_t *root, *mp; uint32_t id; int ctx; } walk_mnt_t;
+typedef struct { int n; vfs_dentry_t *start; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
+struct vfs_dirpos {
+	vfs_dentry_t *d;         /* NULL: not cached, see start */
+	vfs_dentry_t *start;     /* where f->path starts, when d is NULL */
+	int           nmnt;
+	walk_mnt_t    mnt[];
+};
+static uint32_t   walk_gen, walkers[2];
+static grave_t    grave_new, grave_old;
+
+static void grave_free(grave_t g)
+{
+	while (g.in) {
+		vfs_inode_t *in = g.in;
+		g.in = in->grave_next;
+		if (in->in_grave == 7) {
+			kprintf(KERN_ERR "vfs: inode %p ino %lu mode 0x%x in the grave after eviction, retired by %p\n",
+			        in, (unsigned long)in->ino, in->mode, in->retired_by);
+			continue;
+		}
+		/* a walk that got this far opened it: the last close comes back here */
+		uint64_t f = spin_lock_irq(&grave_lock);
+		int opened = in->open_refs != 0;
+		if (opened) in->in_grave = 0;
+		spin_unlock_irq(&grave_lock, f);
+		if (!opened) {
+			in->in_grave = 7;        /* poison: a later retire of freed memory shows */
+			/* the filesystem frees it (kfree, not vfs_inode_free): off any
+			 * task's syscall-end list first, or that list keeps a pointer to
+			 * memory the next allocation reuses (a tmpfs name's inode, then a
+			 * socket's, freed at the walker's syscall end: LTP sendmsg02) */
+			volatile_forget(in);
+			in->iops->evict(in);
+		}
+	}
+	while (g.de) {
+		vfs_dentry_t *d = g.de;
+		g.de = d->grave_next;
+		kfree(d);
+	}
+	/* inodes of dentries the cache dropped (in_grave 2): a walk that got this far
+	 * may have opened one, and then its last close frees it */
+	while (g.fr) {
+		vfs_inode_t *in = g.fr;
+		g.fr = in->grave_next;
+		uint64_t f = spin_lock_irq(&grave_lock);
+		int opened = in->open_refs != 0;
+		in->in_grave = 0;
+		in->cached = 0;
+		spin_unlock_irq(&grave_lock, f);
+		if (!opened) vfs_inode_free(in);
+	}
+	/* last: a filesystem freed here may be what the inodes above evicted into */
+	while (g.call) {
+		vfs_deferred_t *c = g.call;
+		g.call = c->next;
+		c->fn(c);
+	}
+}
+
+static void grave_advance(void)
+{
+	grave_t a = { 0 }, b = { 0 };
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (!walkers[0] && !walkers[1]) {
+		a = grave_old; b = grave_new;
+		grave_old = grave_new = (grave_t){ 0 };
+	} else if (!walkers[(walk_gen & 1) ^ 1]) {
+		a = grave_old;
+		grave_old = grave_new;
+		grave_new = (grave_t){ 0 };
+		walk_gen++;
+	}
+	spin_unlock_irq(&grave_lock, f);
+	grave_free(a);
+	grave_free(b);
+}
+
+static void walk_begin(void)
+{
+	process_t *p = task_current();
+	if (!p || !p->in_syscall || p->walking) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	p->walking = 1;
+	p->walk_gen = walk_gen;
+	walkers[walk_gen & 1]++;
+	spin_unlock_irq(&grave_lock, f);
+}
+
+void vfs_defer(vfs_deferred_t *d)
+{
+	walk_begin();   /* the caller, too, may use what fn frees until its syscall ends */
+	uint64_t f = spin_lock_irq(&grave_lock);
+	d->next = grave_new.call;
+	grave_new.call = d;
+	spin_unlock_irq(&grave_lock, f);
+	grave_advance();
+}
+
+/* Paths are walked as strings from the root, but a task reaches its cwd and an
+ * open directory by what it already holds: permission was checked when it got
+ * them, and dropping privileges does not take them away. So a step that only
+ * follows the path to one of those is not checked again; the anchor's own search
+ * bit, and any step away from it, still are. An absolute path spelled through the
+ * anchor gains nothing the relative one does not already have. */
+static int on_anchor(const char *anchor, const char *start, size_t n)
+{
+	if (!anchor || strncmp(anchor, start, n) != 0) return 0;
+	return anchor[n] == '/' || anchor[n] == '\0';
+}
+
+static int walk_anchored(const char *start, const char *end, int outside)
+{
+	process_t *p = task_current();
+	size_t n = (size_t)(end - start);
+	if (!p) return 0;
+	if (outside == 2) return 0;   /* back at the root by a symlink: the anchors lie above */
+	if (on_anchor(p->walk_anchor[0], start, n) || on_anchor(p->walk_anchor[1], start, n))
+		return 1;
+	if (outside) return 0;   /* the cwd is a path from the root, not from above it */
+	fs_path_t *cwd = fs_cwd_get(p->fs);   /* held: a CLONE_FS sibling may chdir */
+	int r = on_anchor(cwd->s, start, n);
+	fs_path_put(cwd);
+	return r;
+}
+
+/* for the rest of this syscall; without memory the walk just stays strict */
+void vfs_walk_anchor(process_t *p, const char *path)
+{
+	int i = p->walk_anchor[0] ? 1 : 0;
+	if (p->walk_anchor[i]) return;
+	size_t n = strlen(path) + 1;
+	char *c = kmalloc(n);
+	if (c) memcpy(c, path, n);
+	p->walk_anchor[i] = c;
+}
+
+/* Where this syscall's next path starts: at the task's root (top NULL), or, for
+ * a directory held from before a chroot, at the top of the tree above it
+ * (vfs_file_dirpath). A path walks from the top only when it lies on that
+ * directory's anchor. One syscall's paths start at one of the two: mixing them
+ * (renameat from such a directory to a path of the root) is -18 (EXDEV). */
+int vfs_walk_from(process_t *p, vfs_dentry_t *top)
+{
+	int kind = top ? 2 : 1;
+	if (top && p->walk_top && p->walk_top != top) return -EXDEV;
+	if ((p->walk_kinds | kind) == 3) return -EXDEV;
+	p->walk_kinds |= kind;
+	if (top) p->walk_top = top;
+	return 0;
+}
+
+/* The held directory's top, if path is on one of this syscall's anchors */
+static vfs_dentry_t *walk_top_for(process_t *p, const char *path)
+{
+	if (!p || !p->walk_top) return NULL;
+	for (int i = 0; i < 2; i++) {
+		const char *a = p->walk_anchor[i];
+		size_t n = a ? strlen(a) : 0;
+		if (a && strncmp(path, a, n) == 0 && (n == 1 || path[n] == '/' || path[n] == '\0'))
+			return p->walk_top;
+	}
+	return NULL;
+}
+
+/* At syscall exit and task exit, and before anything that may block for long. */
+void vfs_walk_done(process_t *p)
+{
+	for (int i = 0; i < 2; i++) {
+		kfree(p->walk_anchor[i]);
+		p->walk_anchor[i] = NULL;
+	}
+	p->walk_top = NULL;
+	p->walk_kinds = 0;
+	if (!p->walking) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	p->walking = 0;
+	walkers[p->walk_gen & 1]--;
+	spin_unlock_irq(&grave_lock, f);
+	grave_advance();
+}
+
+/* Caller holds grave_lock. */
+static void inode_retire_if_idle(vfs_inode_t *in)
+{
+	if (in->in_grave == 7) {
+		kprintf(KERN_ERR "vfs: retire of an evicted inode %p from %p %p %p\n", in,
+		        ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
+		return;
+	}
+	if (in->open_refs || in->in_grave) return;
+	in->in_grave = 1;
+	in->retired_by = ARCH_RETURN_ADDRESS(0);
+	in->grave_next = grave_new.in;
+	grave_new.in = in;
+}
+
+/* in has lost its last name: it goes once it is also out of every file and walk. */
+void vfs_inode_orphan(vfs_inode_t *in)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (in->deferred_unlink)
+		kprintf(KERN_ERR "vfs: inode %lu orphaned twice, from %p grave=%d refs=%u\n",
+		        (unsigned long)in->ino, ARCH_RETURN_ADDRESS(0), in->in_grave, in->open_refs);
+	in->deferred_unlink = 1;
+	inode_retire_if_idle(in);
+	spin_unlock_irq(&grave_lock, f);
+	grave_advance();
+}
+
+/* An O_TMPFILE file got its first name (linkat): it is no orphan any more and
+ * stays when its last file closes. Only while a file holds it, so it is not in
+ * the grave yet. Called with the filesystem's directory lock held, as orphan is. */
+void vfs_inode_unorphan(vfs_inode_t *in)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (!in->in_grave) in->deferred_unlink = 0;
+	in->linkable = 0;
+	spin_unlock_irq(&grave_lock, f);
+}
+
+static void dentry_retire(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (d->retired) {               /* twice would free it twice */
+		spin_unlock_irq(&grave_lock, f);
+		kprintf(KERN_ERR "vfs: dentry %s retired twice, from %p\n", d->name,
+		        ARCH_RETURN_ADDRESS(0));
+		return;
+	}
+	d->retired = 1;
+	if (d->holds) {                 /* the last close of a directory here frees it */
+		spin_unlock_irq(&grave_lock, f);
+		return;
+	}
+	d->grave_next = grave_new.de;
+	grave_new.de = d;
+	spin_unlock_irq(&grave_lock, f);
+}
+
+/* An open directory holds its dentry: the cache keeps it, and if its name goes
+ * (rmdir, a rename over it, umount) it stays readable, marked retired, until
+ * the hold is dropped. 0: d is retired already, and nothing is held. */
+static int dentry_hold(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	int ok = !d->retired;
+	if (ok) d->holds++;
+	spin_unlock_irq(&grave_lock, f);
+	return ok;
+}
+
+static void dentry_unhold(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (--d->holds == 0 && d->retired) {
+		d->grave_next = grave_new.de;
+		grave_new.de = d;
+	}
+	spin_unlock_irq(&grave_lock, f);
+}
+
+/* Drop one open file description's hold on an inode. Filesystems supporting
+ * open-unlinked semantics (evict hook) defer freeing a name-less inode until
+ * its last fd closes here. Returns 1 if the caller must not free the inode:
+ * the filesystem frees it, or another open still uses it (/proc/self/fd/N
+ * opened a second description of a /proc or /sys file); 0 otherwise. */
+/* A directory whose name is gone (rmdir, a rename over it) takes no new names:
+ * a task standing in it, or rooted there, gets ENOENT (Linux IS_DEADDIR). */
+static int dir_dead(const vfs_inode_t *dir)
+{
+	return dir && S_ISDIR(dir->mode) && dir->deferred_unlink;
+}
+
+int vfs_dir_dead(const vfs_inode_t *dir) { return dir_dead(dir); }
+
+/* A file lets go of its inode. Returns 1 when the caller must free the inode:
+ * this was the last open, no dentry holds it (cached 0) and the grave does not
+ * take it. The count and the cached test are one step under grave_lock: the
+ * dentry cache drops an inode (grave_free: cached = 0, then free unless open)
+ * under the same lock, so exactly one of the two frees it. (Unlocked, a close
+ * that took open_refs to 0 and only then read cached could see the 0 the cache
+ * had just written after freeing it, and free it again: "kfree bad ptr", with
+ * the freed inode's memory already someone else's.) */
+static int vfs_inode_drop_open(vfs_inode_t *in)
+{
+	if (!in) return 0;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (in->open_refs == 0) {                   /* a file that never counted as an open */
+		int free_it = !in->cached;
+		spin_unlock_irq(&grave_lock, f);
+		return free_it;
+	}
+	int last = atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1) == 0;
+	int orphan = in->iops && in->iops->evict && in->deferred_unlink;
+	if (last && orphan) inode_retire_if_idle(in);
+	int free_it = last && !orphan && !in->cached;
+	spin_unlock_irq(&grave_lock, f);
+	if (orphan) grave_advance();
+	return free_it;
+}
+
+/* ── permission check ────────────────────────────────────── */
+/* accmode: bitmask of MAY_READ=4, MAY_WRITE=2, MAY_EXEC=1   */
+#define MAY_READ  4
+#define MAY_WRITE 2
+#define MAY_EXEC  1
+
+/* uid/gid: the filesystem ids to check for (task_fsuid/task_fsgid); the
+ * capabilities that may override the mode are the current task's. */
+static int vfs_check_perm(vfs_inode_t *inode, int accmode, uid_t uid, gid_t gid)
+{
+	if (!inode) return -EACCES;
+	/* Linux inode_permission: nobody, root included, gets write access to an
+	 * immutable inode; it comes before the mode bits and is EPERM, not EACCES */
+	if ((accmode & MAY_WRITE) && IS_IMMUTABLE(inode)) return -EPERM;
+	fs_cred_t c;
+	fs_cred_task(task_current(), &c);
+	c.uid = uid;
+	c.gid = gid;
+	return fs_permission(&c, inode->mode, inode->uid, inode->gid, accmode);
+}
+
+/* May the current task open in with access acc (O_RDONLY/O_WRONLY/O_RDWR)?
+ * For an open that did not come through a walk (a /proc/self/fd reopen). */
+int vfs_may_open(vfs_inode_t *in, int acc)
+{
+	process_t *p = task_current();
+	int mode = (acc == O_WRONLY ? 0 : MAY_READ) | (acc == O_RDONLY ? 0 : MAY_WRITE);
+	if (!p) return 0;
+	int r = vfs_check_perm(in, mode, task_fsuid(p), task_fsgid(p));
+	return r == -EPERM ? r : r ? -EACCES : 0;
+}
+
+/* May the current task look names up in dir? A task's first walks run before it
+ * has an identity to check; kernel threads run as root. */
+int vfs_may_search(vfs_inode_t *dir)
+{
+	process_t *p = task_current();
+	if (!p || !dir || !vfs_check_perm(dir, MAY_EXEC, task_fsuid(p), task_fsgid(p))) return 1;
+	p->walk_denied = 1;
+	return 0;
+}
+
+/* Why a walk stopped, when not at a missing name: the syscall says so (ENOTDIR,
+ * ELOOP, ENAMETOOLONG) instead of the ENOENT every caller reports. The first wins. */
+static void walk_fail(int err)
+{
+	process_t *p = task_current();
+	if (p && !p->walk_err) p->walk_err = err;
+}
+
+/* A filesystem's lookup or readlink that refuses a name it has (procfs: an
+ * fd of a task the caller may not trace) says why: EACCES, not ENOENT. */
+void vfs_walk_refuse(int err)
+{
+	walk_fail(err);
+}
+
+/* A new name longer than NAME_MAX: ENAMETOOLONG, as Linux, before any other
+ * check. The walk refuses such a name on the way (walk_fail), but the calls
+ * below make the last name themselves from the parent: a 4 KB name went to
+ * ramfs as a file (test_uaccess longpath). */
+static int new_name_too_long(const char *fname)
+{
+	return strlen(fname) > 255;
+}
+
+/* A name is made, found or removed only in a directory. A filesystem's
+ * directory ops read the inode's private data as an entry list, so on a
+ * regular file they would write into its data index. */
+static int not_dir(vfs_dentry_t *parent)
+{
+	return parent && parent->inode && !S_ISDIR(parent->inode->mode);
+}
+
+/* Linux may_delete, past the directory's own write permission: a name goes
+ * neither from an append-only directory nor when its file is immutable,
+ * append-only or a swap file (EPERM), and in a sticky directory only by its
+ * file's owner, the directory's, or a holder of CAP_FOWNER over the file
+ * (check_sticky). A name that is not there is no refusal: the operation says
+ * ENOENT. */
+static int delete_denied(vfs_inode_t *dir, const char *name)
+{
+	process_t *p = task_current();
+	if (IS_APPEND(dir)) return -EPERM;
+	if (!dir->iops) return 0;
+	if (dir->iops->may_delete) {
+		int r = dir->iops->may_delete(dir, name);
+		if (r) return r;
+	}
+	/* Look the victim up only when something depends on it: its flags on a
+	 * filesystem that keeps them without may_delete (ext2: lookup gives a copy),
+	 * or a sticky directory the caller does not own. Every unlink used to look
+	 * up, and a tmpfs inode freed by a racing unlink was read (rmdirrace crash). */
+	int sticky = (dir->mode & S_ISVTX) && p && dir->uid != task_fsuid(p);
+	int flags = !dir->iops->may_delete && dir->iops->fileattr_get;
+	if ((!sticky && !flags) || !dir->iops->lookup) return 0;
+	vfs_inode_t *in = dir->iops->lookup(dir, name);
+	if (!in) return 0;
+	int denied = flags && (IS_APPEND(in) || IS_IMMUTABLE(in) || in->swapfile);
+	if (!denied && sticky) denied = !fs_owner_or_capable(in->uid, in->gid);
+	if (!in->cached) vfs_inode_free(in);
+	return denied ? -EPERM : 0;
+}
+
+/* May the current task add or drop names in dir? */
+static int may_change(vfs_inode_t *dir)
+{
+	process_t *p = task_current();
+	return vfs_check_perm(dir, MAY_WRITE | MAY_EXEC, task_fsuid(p), task_fsgid(p));
+}
+
+int vfs_may_write(vfs_inode_t *in)
+{
+	process_t *p = task_current();
+	return vfs_check_perm(in, MAY_WRITE, task_fsuid(p), task_fsgid(p));
+}
+
+/* fchdir: entering an already open directory still needs search permission */
+int vfs_may_enter(vfs_inode_t *dir)
+{
+	process_t *p = task_current();
+	return vfs_check_perm(dir, MAY_EXEC, task_fsuid(p), task_fsgid(p));
+}
+
+/* ── dentry pool ─────────────────────────────────────────── */
+
+/* A cached dentry whose inode lookup can make again (lookup_copy: a disk
+ * filesystem's) is also on the cache order list, newest first. When the cache
+ * passes its limit the oldest unheld leaves are dropped, and their inodes once no
+ * walk can still hold them. tmpfs and the like keep their files in their inodes:
+ * they are never on the list. Caller holds vfs_lock for all of this. */
+static vfs_dentry_t *lru_head, *lru_tail;
+
+static void lru_remove(vfs_dentry_t *d)
+{
+	if (d->lru_prev) d->lru_prev->lru_next = d->lru_next; else if (lru_head == d) lru_head = d->lru_next;
+	if (d->lru_next) d->lru_next->lru_prev = d->lru_prev; else if (lru_tail == d) lru_tail = d->lru_prev;
+	d->lru_prev = d->lru_next = NULL;
+}
+
+static void lru_push(vfs_dentry_t *d)
+{
+	d->lru_prev = NULL;
+	d->lru_next = lru_head;
+	if (lru_head) lru_head->lru_prev = d; else lru_tail = d;
+	lru_head = d;
+}
+
+/* a cache hit: d moves to the young end (if it is on the list at all) */
+static void lru_touch(vfs_dentry_t *d)
+{
+	if (!d->lru_prev) return;   /* at the head, or not on the list */
+	lru_remove(d);
+	lru_push(d);
+}
+
+/* Every cached child by (parent, name), beside the child lists: a lookup walked
+ * its parent's list comparing names, so in a directory of 16000 cached names
+ * each stat compared 16000 strings with interrupts off (250 us; Linux's dcache
+ * hashes them the same way). A dentry is in the hash exactly while it is in a
+ * child list; dentry_link and dentry_unlink keep both, and a rename that keeps
+ * the parent rehashes the new name. Under vfs_lock. */
+#if DENTRY_MAX >= 131072
+#define DHASH_BITS 15
+#elif DENTRY_MAX >= 16384
+#define DHASH_BITS 12
+#elif DENTRY_MAX >= 2048
+#define DHASH_BITS 9
+#else
+#define DHASH_BITS 7
+#endif
+static vfs_dentry_t *dhash[1u << DHASH_BITS];
+
+static uint32_t dname_hash(const vfs_dentry_t *parent, const char *name)
+{
+	uint64_t h = 1469598103934665603ULL ^ (uint64_t)(uintptr_t)parent;   /* FNV-1a, seeded by the parent */
+	for (int i = 0; name[i] && i < 255; i++) { h ^= (uint8_t)name[i]; h *= 1099511628211ULL; }
+	return (uint32_t)(h ^ (h >> 32));
+}
+
+static void dhash_insert(vfs_dentry_t *d)
+{
+	d->hval = dname_hash(d->parent, d->name);
+	vfs_dentry_t **b = &dhash[d->hval & ((1u << DHASH_BITS) - 1)];
+	d->hnext = *b;
+	if (*b) (*b)->hpprev = &d->hnext;
+	*b = d;
+	d->hpprev = b;
+}
+
+static void dhash_remove(vfs_dentry_t *d)
+{
+	if (!d->hpprev) return;
+	*d->hpprev = d->hnext;
+	if (d->hnext) d->hnext->hpprev = d->hpprev;
+	d->hpprev = NULL;
+	d->hnext = NULL;
+}
+
+/* parent's cached child called name (the newest, should there be two), or NULL */
+static vfs_dentry_t *dentry_child_find(vfs_dentry_t *parent, const char *name)
+{
+	uint32_t h = dname_hash(parent, name);
+	for (vfs_dentry_t *d = dhash[h & ((1u << DHASH_BITS) - 1)]; d; d = d->hnext)
+		if (d->hval == h && d->parent == parent && strcmp(d->name, name) == 0) return d;
+	return NULL;
+}
+
+static void dentry_link(vfs_dentry_t *parent, vfs_dentry_t *d)
+{
+	d->parent = parent;
+	d->next   = parent->child;
+	if (d->next) d->next->pprev = &d->next;
+	parent->child = d;
+	d->pprev  = &parent->child;
+	dhash_insert(d);
+	if (d->inode && d->inode->lookup_copy) lru_push(d);
+}
+
+/* Out of its parent's child list and the cache order. next is left as it was:
+ * the dentry goes to the grave, and nothing follows it from here. */
+static void dentry_unlink(vfs_dentry_t *d)
+{
+	if (!d->pprev) return;
+	*d->pprev = d->next;
+	if (d->next) d->next->pprev = d->pprev;
+	d->pprev = NULL;
+	dhash_remove(d);
+	lru_remove(d);
+}
+
+/* A leaf no one holds: not a mountpoint or bind root (pins), not a task's root,
+ * not open, and its inode a copy lookup can make again. A mount's own root is in
+ * no child list (pprev NULL). */
+static int dentry_evictable(vfs_dentry_t *d)
+{
+	vfs_inode_t *in = d->inode;
+	return d->pprev && !d->child && !d->pins && !d->retired && !d->holds &&
+	       in && in->lookup_copy && !in->open_refs && !in->in_grave && d != root_dentry;
+}
+
+/* A copy lookup made for d alone goes with d, to the grave: freed once no walk
+ * can hold it, or by its last close if a file has it open. */
+static void dentry_copy_to_grave(vfs_dentry_t *d)
+{
+	vfs_inode_t *in = d->inode;
+	if (!in || !in->lookup_copy) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (!in->in_grave) {
+		in->in_grave = 2;
+		in->grave_next = grave_new.fr;
+		grave_new.fr = in;
+	}
+	spin_unlock_irq(&grave_lock, f);
+}
+
+/* d is leaving the cache: what is cached below it goes first, or a child
+ * would keep pointing at d once d is freed (the cache's eviction unlinks it
+ * through that pointer). Only a directory that caches nothing holds names
+ * below a removed directory: a cgroup's files kept for a bind (walk_kept),
+ * gone with its rmdir. One a mount still holds stays with the mount, out of
+ * the tree. Caller holds vfs_lock. */
+static void dentry_drop_below(vfs_dentry_t *d)
+{
+	for (;;) {
+		vfs_dentry_t *c = d;
+		while (c->child) c = c->child;
+		if (c == d) return;
+		dentry_unlink(c);
+		if (c->pins) { c->parent = NULL; continue; }
+		dentry_copy_to_grave(c);
+		dentry_retire(c);
+		dentry_count--;
+	}
+}
+
+static void dentry_evict(vfs_dentry_t *d)
+{
+	dentry_unlink(d);
+	dentry_copy_to_grave(d);
+	dentry_retire(d);
+	dentry_count--;
+}
+
+/* Drop up to want of the oldest evictable dentries, looking at no more than eight
+ * times as many: one held for long goes to the young end and is not met again
+ * soon. except is the directory a caller is about to cache into. */
+static void dcache_evict(int want, vfs_dentry_t *except)
+{
+	int got = 0;
+	for (int seen = 0; lru_tail && got < want && seen < want * 8; seen++) {
+		vfs_dentry_t *d = lru_tail;
+		if (d != except && dentry_evictable(d)) {
+			dentry_evict(d);
+			got++;
+		} else {
+			lru_remove(d);
+			lru_push(d);
+		}
+	}
+}
+
+#define DCACHE_EVICT_BATCH 64
+
+/* The dentry cache's shrinker (Linux prune_dcache_sb under memory pressure):
+ * drop up to want of the oldest dentries nothing holds, with the inode copies
+ * they cache. The cache is capped by count (vfs_dentry_max), and on ext2 a
+ * dentry with its inode is several KB: a 1.7 GB machine had 1.1 GB in it and
+ * nothing could take it back, so sessions were refused ENOMEM. Returns how
+ * many went; their memory follows once the walks of the moment have ended. */
+int vfs_dcache_shrink(int want)
+{
+	/* tried, never waited for: an allocation made under vfs_lock (a dentry's
+	 * own) can come here through OOM, and would wait on itself */
+	uint64_t f;
+	if (!spin_trylock_irq(&vfs_lock, &f)) return 0;
+	int before = dentry_count;
+	dcache_evict(want, NULL);
+	int got = before - dentry_count;
+	spin_unlock_irq(&vfs_lock, f);
+	if (got) grave_advance();
+	return got;
+}
+
+static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode)
+{
+	/* The lookup that returned inode ran unlocked, so unlink may have overtaken
+	 * it. Its dentry sweep has run or waits for vfs_lock, so nothing would remove
+	 * this one, and it would outlive the inode. */
+	if (inode && inode->deferred_unlink) return NULL;
+
+	vfs_dentry_t *d = kmalloc(sizeof(*d));
+	if (!d) return NULL;
+
+	int nlen = 0;
+	while (name[nlen] && nlen < 255) nlen++;
+	memcpy(d->name, name, nlen);
+	d->name[nlen] = '\0';
+
+	if (vfs_dentry_is_volatile(parent)) parent = NULL;   /* holds no child list */
+	if (parent && parent->retired) parent = NULL;        /* dropped meanwhile: nothing would find it */
+
+	d->inode  = inode;
+	d->parent = parent;
+	d->child  = NULL;
+	d->next   = NULL;
+	d->pins   = 0;
+	d->retired = 0;
+	d->grave_next = NULL;
+	d->pprev  = NULL;
+	d->lru_prev = d->lru_next = NULL;
+	d->holds  = 0;
+	d->hnext  = NULL;
+	d->hpprev = NULL;
+
+	if (parent) {
+		/* full: make room among the oldest first, never under the new name */
+		if (dentry_count >= dentry_max_val) dcache_evict(DCACHE_EVICT_BATCH, parent);
+		static int warned;
+		if (dentry_count >= dentry_max_val && !warned) {   /* everything left is held */
+			warned = 1;
+			kprintf(KERN_WARN "vfs: %d dentries cached, past the limit (vfs_dentry_max)\n", dentry_count);
+		}
+		dentry_link(parent, d);
+		/* Caching a dentry is not a hard link: nlink is the directory-entry
+		 * count, managed by the filesystem (create/link/unlink), not bumped on
+		 * every path lookup. */
+	}
+
+	if (inode) inode->cached = 1;
+	dentry_count++;
+
+	return d;
+}
+
+vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	/* One dentry per name: a concurrent walk may have cached the name already,
+	 * with its own copy of the inode (a disk filesystem's lookup makes a new one
+	 * each time). A second dentry under the same name would outlive the unlink
+	 * that drops the first, and later name a file that is gone or another file
+	 * that got its inode number. The one there wins; inode is then not taken
+	 * (the caller still owns it: dentry_adopt frees an uncached one). */
+	vfs_dentry_t *d = parent && !vfs_dentry_is_volatile(parent) ? dentry_child_find(parent, name) : NULL;
+	if (!d) d = _dentry_create(parent, name, inode);
+	spin_unlock_irq(&vfs_lock, f);
+	return d;
+}
+
+/* Test kernels only (PR_REAOS_TEST_HOOK bit 8): 200 ms between a create's
+ * filesystem answer and caching the new name, so a remove lands there for certain. */
+static void hook_pause(uint32_t bit)
+{
+	process_t *c = task_current();
+	if (!c || !c->vm || !(c->vm->test_hook & bit)) return;
+	uint64_t end = mono_ns() + 200000000ULL;
+	while (mono_ns() < end) task_sleep_until_ns(end);
+}
+
+static void create_test_pause(void)
+{
+	hook_pause(8);
+}
+
+/* dentry_names_seq before a create asks the filesystem: what dentry_cache_new
+ * compares against */
+static uint32_t names_seq_now(void)
+{
+	return __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
+}
+
+/* Cache a name a create just made, as walk_lookup caches one it found: only if
+ * no name in the cache was removed or renamed since seq was read before the
+ * create, and no remove is under way in parent. Otherwise the name may be gone
+ * already (an unlink or rmdir of the same name, racing between the create and
+ * here: rmdir takes whatever the name holds by then), and a dentry made now
+ * would outlive it, naming the freed inode to every later walk (rmdirrace on
+ * Casper: a file evicted under a cached name, then thousands of frees of its
+ * memory and a panic in fput). NULL: not cached; the next lookup asks the
+ * filesystem again. */
+static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
+{
+	create_test_pause();
+	if (!parent || vfs_dentry_is_volatile(parent)) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *d = NULL;
+	if (seq == dentry_names_seq && !parent->unlinking) {
+		d = dentry_child_find(parent, name);   /* one dentry per name, as vfs_dentry_create */
+		if (!d) d = _dentry_create(parent, name, in);
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return d;
+}
+
+/* A name left the directory: every dentry under it goes (vfs_dentry_create
+ * keeps one per name; were there two, one left would name a gone file).
+ * Caller holds vfs_lock. */
+static void dentry_drop_name(vfs_dentry_t *parent, const char *name)
+{
+	for (vfs_dentry_t *d; (d = dentry_child_find(parent, name)); ) {
+		dentry_unlink(d);
+		dentry_drop_below(d);
+		dentry_copy_to_grave(d);
+		dentry_retire(d);
+		dentry_count--;
+	}
+}
+
+/* A filesystem may free a file's inode inside the remove itself (tmpfs puts a
+ * name-less inode in the grave at once). A walk that finds the name in the
+ * cache after that, and before the cache drops it, would start too late for the
+ * grave to wait on it. So the name leaves the cache first, and no lookup caches
+ * it again (parent->unlinking) until the filesystem has answered: a walk then
+ * either began before the remove (the grave waits for it) or finds no name.
+ * Returns the detached dentries, for names_settle. */
+/* Test kernels only (PR_REAOS_TEST_HOOK bit 4): 200 ms between a rename's
+ * filesystem answer and its dentry update, so a walk lands there for certain. */
+static void rename_test_pause(void)
+{
+	process_t *c = task_current();
+	if (!c || !c->vm || !(c->vm->test_hook & 4)) return;
+	uint64_t end = mono_ns() + 200000000ULL;
+	while (mono_ns() < end) task_sleep_until_ns(end);
+}
+
+/* The cached dentry of the directory a volatile parent stands for: a walk that
+ * found the directory uncached (its lookup raced name changes past its retries)
+ * holds a volatile slot, while another walk may have cached the same directory
+ * meanwhile, names under it too. Among the children of the slot's real parent,
+ * the one with the same inode. NULL: none cached. Caller holds vfs_lock. */
+static vfs_dentry_t *names_real(vfs_dentry_t *p)
+{
+	if (!p || !vfs_dentry_is_volatile(p)) return p;
+	vfs_dentry_t *up = p->parent;
+	if (!up || vfs_dentry_is_volatile(up)) return NULL;
+	for (vfs_dentry_t *c = up->child; c; c = c->next)
+		if (c->inode == p->inode && !c->retired) return c;
+	return NULL;
+}
+
+static vfs_dentry_t *names_detach(vfs_dentry_t *parent, const char *name)
+{
+	vfs_dentry_t *out = NULL;
+	if (!parent) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	dentry_names_seq++;   /* a volatile parent too: a create racing this caches nothing */
+	int vol = vfs_dentry_is_volatile(parent);
+	vfs_dentry_t *real = names_real(parent);
+	/* the directory's cached names go even when the caller reached it uncached:
+	 * left there, one would outlive the remove and name the freed inode to every
+	 * later walk (rmdirrace on Casper: a cached x under /tmp/rmdirrace while the
+	 * rmdir that took x had walked to the directory uncached) */
+	if (!vol) parent->unlinking++;
+	for (vfs_dentry_t *d; real && (d = dentry_child_find(real, name)); ) {
+		dentry_unlink(d);
+		d->next = out;
+		out = d;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return out;
+}
+
+/* The filesystem answered: gone, the detached dentries go to the grave (and any
+ * cached since, which only vfs_dentry_create can have made); kept, they go back. */
+static void names_settle_locked(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+{
+	if (!parent) return;
+	dentry_names_seq++;
+	int vol = vfs_dentry_is_volatile(parent);
+	while (list) {
+		vfs_dentry_t *d = list;
+		list = d->next;
+		d->next = NULL;
+		/* a removed name's inode copy goes with it: it was kept for ever (an
+		 * ext2 vnode and its in-core inode per unlink or rmdir, whose dead list
+		 * every later inode allocation walked: 16000 mkdir+rmdir took 0.4 s,
+		 * then 14 s, then 29 s on one mount) */
+		/* kept: back where names_detach took it, unless its inode went meanwhile.
+		 * Two removes of one name detach in turn; the first to reach the
+		 * filesystem takes the name, the other fails and would put back a
+		 * dentry naming the inode the first one freed (rmdirrace on Casper:
+		 * child rmdir won, the parent's rmdir relinked x, every later open of
+		 * x freed the inode's memory again). A disk filesystem's copy carries
+		 * no such mark, and its file says ENOENT once freed (ext2 priv->dead). */
+		int keep = !gone && d->inode && !d->inode->deferred_unlink;
+		if (keep) dentry_link(vol ? d->parent : parent, d);
+		else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
+	}
+	/* gone: whatever is cached under the name now names nothing, a dentry the
+	 * real directory got while the caller held it volatile included */
+	vfs_dentry_t *real = names_real(parent);
+	if (gone && real) dentry_drop_name(real, name);
+	if (!vol) parent->unlinking--;
+}
+
+static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	names_settle_locked(parent, name, list, gone);
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+/* Cache a name just made (seq: names_seq_now() before the create); in is let
+ * go unless the cache took it. */
+static void dentry_adopt(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
+{
+	if (!in) return;
+	dentry_cache_new(parent, name, in, seq);
+	if (!in->cached) vfs_inode_free(in);
+}
+
+/* An empty directory nothing can be made in: the root a chroot into a generated
+ * directory (procfs) gets. Such a directory has no dentry of its own to hold,
+ * and its names belong to a task that may be gone; Linux leaves a dead, empty
+ * directory there once the task exits, and Chromium's sandbox chroots into
+ * /proc/self/fdinfo/ of a short-lived child for exactly that. One for all:
+ * it never changes, is in no list and is never evicted. */
+static int empty_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	(void)dir; (void)name; (void)mode;
+	return -EACCES;
+}
+static int empty_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir; (void)idx; (void)out;
+	return -1;
+}
+static vfs_iops_t empty_root_iops = { .create = empty_create, .readdir = empty_readdir };
+static vfs_inode_t empty_root_inode = {
+	.ino = 1, .mode = S_IFDIR | 0555, .nlink = 2, .refcount = 1, .cached = 1,
+	.iops = &empty_root_iops,
+};
+static vfs_dentry_t empty_root = { .name = "/", .inode = &empty_root_inode, .holds = 1 };   /* never let go */
+
+vfs_dentry_t *vfs_empty_root(void)
+{
+	return &empty_root;
+}
+
+/* d becomes a task's root, or a session's: it is held like an open directory,
+ * so an rmdir or a rename over it leaves it readable, retired, until the last
+ * task standing in it lets go (Linux: fs->root is a counted path). 0: d is
+ * retired already, and nothing is held. */
+int vfs_root_get(vfs_dentry_t *d)
+{
+	if (!dentry_hold(d)) return 0;
+	/* and its inode, as an open directory does: a filesystem frees a nameless
+	 * one once it is out of every file (an rmdir racing this finds the count
+	 * up by the time its grave runs, after this syscall) */
+	if (d->inode) atomic_fetch_add32((volatile uint32_t *)&d->inode->open_refs, 1);
+	return 1;
+}
+
+/* One more task shares a root already held (fork without CLONE_FS) */
+void vfs_root_dup(vfs_dentry_t *d)
+{
+	if (!d) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	d->holds++;
+	spin_unlock_irq(&grave_lock, f);
+	if (d->inode) atomic_fetch_add32((volatile uint32_t *)&d->inode->open_refs, 1);
+}
+
+void vfs_root_put(vfs_dentry_t *d)
+{
+	if (!d) return;
+	if (vfs_inode_drop_open(d->inode)) vfs_inode_free(d->inode);
+	dentry_unhold(d);
+}
+
+void vfs_dentry_pin(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	d->pins++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+void vfs_dentry_unpin(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	d->pins--;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+/* Caller holds vfs_lock. */
+static int dentry_tree_pinned(vfs_dentry_t *root)
+{
+	vfs_dentry_t *d = root;
+	for (;;) {
+		if (d->pins) return 1;
+		if (d->child) { d = d->child; continue; }
+		while (d != root && !d->next) d = d->parent;
+		if (d == root) return 0;
+		d = d->next;
+	}
+}
+
+/* Free the dentries of a dead mount, depth first but without recursion: a tree
+ * can be as deep as PATH_MAX allows. root is the mount's, so its ->parent lies
+ * outside and is never followed. An inode still open stays with its files, and
+ * the last close frees it. */
+void vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *d = root;
+	for (;;) {
+		while (d->child) d = d->child;
+		vfs_dentry_t *up = d == root ? NULL : d->parent;
+		dentry_unlink(d);
+		if (free_inodes && d->inode) {
+			/* as in vfs_inode_drop_open: cached and open_refs are decided
+			 * together under grave_lock, so this and a last close never both
+			 * free the inode (lock order vfs_lock -> grave_lock, as dentry_retire) */
+			vfs_inode_t *in = d->inode;
+			uint64_t g = spin_lock_irq(&grave_lock);
+			if (!in->static_inode) in->cached = 0;   /* a fixed one stays, in other mounts too */
+			int free_it = !in->open_refs;
+			spin_unlock_irq(&grave_lock, g);
+			if (free_it) vfs_inode_free(in);
+		}
+		dentry_retire(d);
+		dentry_count--;
+		if (!up) break;
+		d = up;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+typedef struct {
+	uint32_t      refcount;
+	vfs_dentry_t *root;
+	void        (*release)(vfs_inode_t *root);
+} simple_sb_t;
+
+static void simple_get_sb(void *priv)
+{
+	atomic_fetch_add32(&((simple_sb_t *)priv)->refcount, 1);
+}
+
+static void simple_kill_sb(void *priv)
+{
+	simple_sb_t *sb = priv;
+	if (atomic_sub_fetch32(&sb->refcount, 1) != 0) return;
+	vfs_inode_t *in = sb->root->inode;
+	vfs_dentry_free_tree(sb->root, !sb->release);
+	if (sb->release) sb->release(in);
+	kfree(sb);
+}
+
+int vfs_simple_sb(vfs_mount_t *mnt, void (*release)(vfs_inode_t *root))
+{
+	simple_sb_t *sb = kmalloc(sizeof(*sb));
+	if (!sb) return -1;
+	sb->refcount = 1;
+	sb->root     = mnt->root;
+	sb->release  = release;
+	mnt->priv    = sb;
+	mnt->get_sb  = simple_get_sb;
+	mnt->kill_sb = simple_kill_sb;
+	return 0;
+}
+
+/* ── path resolution ─────────────────────────────────────── */
+
+/* Flags of the mount whose tree holds d: a mount root is the first dentry above d
+ * that any mount in this namespace claims. Caller holds vfs_lock. */
+/* The detached mounts (fsmount, open_tree), linked by next as a table's
+ * are: a walk through one's fd starts at its root, which no table holds, and
+ * still answers to its flags (a read-only one refuses writes) and its ID.
+ * Under vfs_lock. */
+static vfs_mount_t *detached_mounts;
+
+static vfs_mount_t *detached_rooted_at(vfs_dentry_t *d)
+{
+	for (; d; d = d->parent)
+		for (vfs_mount_t *m = detached_mounts; m; m = m->next)
+			if (m->root == d) return m;
+	return NULL;
+}
+
+static unsigned long dentry_mnt_flags(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	for (vfs_dentry_t *c = d; c; c = c->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == c) return m->flags;
+	vfs_mount_t *dm = detached_rooted_at(d);
+	return dm ? dm->flags : 0;
+}
+
+/* The vfs_path_mnt_flags checks ahead of each write run on an earlier walk than
+ * the one the operation uses, and a task can swap a symlink in between. This asks
+ * about the dentry actually reached. */
+int vfs_dentry_readonly(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	unsigned long fl = dentry_mnt_flags(d);
+	spin_unlock_irq(&vfs_lock, f);
+	return !!(fl & MS_RDONLY);
+}
+
+/* Root of the mount holding d, or NULL for the part of the tree no mount claims. */
+static vfs_dentry_t *dentry_mnt_root(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *root = NULL;
+	for (; d && !root; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) { root = d; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return root;
+}
+
+/* The block device under d's filesystem, held for the caller; NULL if none. An open
+ * file keeps it after a lazy unmount, so the disk's name is not given to other
+ * hardware while the old filesystem can still read. */
+static void *dentry_bdev_get(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	void *bd = NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (int found = 0; d && !found; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) {
+				found = 1;
+				if (m->bdev) { bd = m->bdev; block_get(bd); }
+				break;
+			}
+	spin_unlock_irq(&vfs_lock, f);
+	return bd;
+}
+
+/* st_dev of the filesystem d is on: each mount numbers its own, a bind and a
+ * namespace copy keep their source's, so find -xdev, du -x and tools reading
+ * /proc/self/mountinfo see mount points. */
+static uint32_t sdev_next = 16;
+static uint32_t mnt_id_next = 20;   /* mountinfo IDs, as Linux's mnt_id_ida hands them out */
+
+static uint32_t dentry_sdev(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint32_t dev = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (int found = 0; d && !found; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) { found = 1; dev = m->sdev; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return dev;
+}
+
+/* Landlock: d and every directory above it, each as (st_dev, inode number),
+ * up to the namespace's root, from a filesystem's root on at the mountpoint it
+ * covers (the mountpoint counts too: a rule may be on it). A dentry's st_dev
+ * is its mount's, known once the walk reaches that mount's root. */
+#define LL_LINEAGE_MAX 64   /* deeper than this finds no rule above: refused, the safe side */
+static int dentry_lineage(vfs_dentry_t *d, vfs_objid_t *out, int max)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	int n = 0, from = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_dentry_t *c = d; c && n < max;) {
+		out[n].ino = c->inode ? c->inode->ino : 0;
+		out[n].sdev = 0;
+		n++;
+		vfs_mount_t *m = NULL;
+		for (vfs_mount_t *x = ns->mounts; x; x = x->next)
+			if (x->root == c) { m = x; break; }
+		if (m) {
+			for (int i = from; i < n; i++) out[i].sdev = m->sdev;
+			from = n;
+			if (!m->mountpoint || m->mountpoint == c) break;   /* the namespace's root */
+			c = m->mountpoint;
+			continue;
+		}
+		if (!c->parent || c->parent == c) break;
+		c = c->parent;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
+/* 0, or -EACCES when the task's Landlock domain refuses want on d */
+static __attribute__((noinline)) int ll_check(vfs_dentry_t *d, uint64_t want)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !d) return 0;
+	vfs_objid_t lin[LL_LINEAGE_MAX];
+	int n = dentry_lineage(d, lin, LL_LINEAGE_MAX);
+	return landlock_denied(p->landlock, lin, n, want) ? -EACCES : 0;
+}
+
+/* The Landlock rights an open asks for: EXECUTE for exec, READ_DIR for a
+ * directory, READ_FILE and WRITE_FILE by the access mode, TRUNCATE for O_TRUNC
+ * of a file that was there (a new one is not truncated) */
+static uint64_t ll_open_rights(vfs_inode_t *in, int flags, int existed)
+{
+	int acc = flags & 3;
+	if (flags & O_KEXEC) return LANDLOCK_ACCESS_FS_EXECUTE;
+	if (S_ISDIR(in->mode)) return LANDLOCK_ACCESS_FS_READ_DIR;
+	uint64_t r = 0;
+	if (acc == 0 || acc == 2) r |= LANDLOCK_ACCESS_FS_READ_FILE;
+	if (acc == 1 || acc == 2) r |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+	if ((flags & O_TRUNC) && existed && S_ISREG(in->mode)) r |= LANDLOCK_ACCESS_FS_TRUNCATE;
+	return r;
+}
+
+/* Landlock on a dentry a caller outside vfs.c resolved (truncate) */
+int vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want)
+{
+	return ll_check(d, want);
+}
+
+/* An open file and Landlock, where no walk came by (/proc/self/fd reopen,
+ * ftruncate): the file's own path must still name that file, and the rights
+ * are checked there; a file whose path no longer leads to it is refused under
+ * a domain (the safe side: Linux checks the name the file still has). */
+int vfs_ll_check_file(vfs_file_t *f, uint64_t want)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !want) return 0;
+	if (!f || !f->inode || f->path[0] != '/') return -EACCES;
+	vfs_dentry_t *d = vfs_dentry_resolve(f->path);
+	if (!d || d->inode != f->inode) {
+		if (!d || !d->inode || d->inode->ino != f->inode->ino || dentry_sdev(d) != f->sdev) return -EACCES;
+	}
+	return ll_check(d, want);
+}
+
+/* a file moved or linked from directory from into to: 0, or -EXDEV (Landlock REFER) */
+static __attribute__((noinline)) int ll_refer(vfs_dentry_t *from, vfs_dentry_t *to)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !from || !to || from == to) return 0;
+	vfs_objid_t a[LL_LINEAGE_MAX / 2], b[LL_LINEAGE_MAX / 2];
+	int na = dentry_lineage(from, a, LL_LINEAGE_MAX / 2), nb = dentry_lineage(to, b, LL_LINEAGE_MAX / 2);
+	return landlock_refer_denied(p->landlock, a, na, b, nb);
+}
+
+/* the REMOVE_* right for a file of this type */
+static uint64_t ll_remove_right(mode_t mode)
+{
+	return S_ISDIR(mode) ? LANDLOCK_ACCESS_FS_REMOVE_DIR : LANDLOCK_ACCESS_FS_REMOVE_FILE;
+}
+
+/* the MAKE_* right for a new file of this type */
+static uint64_t ll_make_right(mode_t mode)
+{
+	switch (mode & 0xF000) {
+	case S_IFDIR:  return LANDLOCK_ACCESS_FS_MAKE_DIR;
+	case S_IFLNK:  return LANDLOCK_ACCESS_FS_MAKE_SYM;
+	case S_IFIFO:  return LANDLOCK_ACCESS_FS_MAKE_FIFO;
+	case S_IFSOCK: return LANDLOCK_ACCESS_FS_MAKE_SOCK;
+	case S_IFCHR:  return LANDLOCK_ACCESS_FS_MAKE_CHAR;
+	case S_IFBLK:  return LANDLOCK_ACCESS_FS_MAKE_BLOCK;
+	default:       return LANDLOCK_ACCESS_FS_MAKE_REG;
+	}
+}
+
+uint32_t vfs_path_sdev(const char *path)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	return d ? dentry_sdev(d) : 0;
+}
+
+/* mountinfo's ID of the mount whose tree holds what path names (statx's
+ * STATX_MNT_ID); 0 when it is on none */
+uint32_t vfs_path_mnt_id(const char *path)
+{
+	uint32_t id = 0;
+	vfs_path_mount_root(path, &id);
+	return id;
+}
+
+/* The view a walk ended in (vfs_mount_t.under_id): the innermost bind of a
+ * tree into another place it came in through, else the namespace's root view
+ * (pivot_view) while that mount is there, else none */
+static uint32_t walk_view(const walk_mnts_t *ms)
+{
+	for (int i = ms ? ms->n - 1 : -1; i >= 0; i--)
+		if (ms->mnt[i].ctx) return ms->mnt[i].id;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint32_t v = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->root_view ? ns->mounts : NULL; m && !v; m = m->next)
+		if (m->mnt_id == ns->root_view) v = m->mnt_id;
+	spin_unlock_irq(&vfs_lock, f);
+	return v;
+}
+
+/* The mount entry whose tree holds d, counted as one more open file through it
+ * (as Linux holds the vfsmount, not the filesystem): umount of that entry is EBUSY
+ * until mount_unhold, while another entry showing the same filesystem may go. */
+static vfs_mount_t *dentry_mount_hold(vfs_dentry_t *d, uint32_t view)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *hit = mnt_prop_holder(ns, d, view, NULL);
+	if (hit) hit->files++;
+	if (!hit && (hit = detached_rooted_at(d))) hit->files++;   /* inside a detached mount */
+	spin_unlock_irq(&vfs_lock, f);
+	return hit;
+}
+
+static void mount_rehold(vfs_mount_t *m)
+{
+	if (!m) return;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+static void mount_release(vfs_mount_t *m);
+static void mount_detached_drop(vfs_mount_t *m);
+
+static void mount_unhold(vfs_mount_t *m)
+{
+	if (!m) return;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int last = --m->files == 0 && m->gone;
+	int lost = !last && m->files == 0 && m->detached;   /* never attached: it goes now */
+	spin_unlock_irq(&vfs_lock, f);
+	if (last) mount_release(m);
+	if (lost) mount_detached_drop(m);
+}
+
+/* A file open for writing counts in its mount's writers (Linux mnt_want_write
+ * held by an open file): sb_prepare_remount_readonly says EBUSY while any is. */
+static void mount_writer_take(vfs_file_t *f)
+{
+	if (!f->mnt || (f->flags & O_PATH) || !(f->flags & 3)) return;
+	atomic_fetch_add32((volatile uint32_t *)&f->mnt->writers, 1);
+	f->mnt_writer = 1;
+}
+
+static void mount_writer_drop(vfs_file_t *f)
+{
+	if (!f->mnt_writer) return;
+	atomic_sub_fetch32((volatile uint32_t *)&f->mnt->writers, 1);
+	f->mnt_writer = 0;
+}
+
+static void file_free(vfs_file_t *f)
+{
+	if (f->at) { dentry_unhold(f->at->d ? f->at->d : f->at->start); kfree(f->at); }
+	if (f->bdev) block_put(f->bdev);
+	mount_writer_drop(f);
+	mount_unhold(f->mnt);
+	kfree(f->lpath);
+	kfree(f);
+}
+
+/* boot code resolves before the first task exists */
+static vfs_dentry_t boot_volatile;
+
+static vfs_dentry_t *volatile_slot(void)
+{
+	process_t *p = task_current();
+	return p ? &p->resolved : &boot_volatile;
+}
+
+/* Who frees a walk's volatile result. Callers used to: an open keeps it, a few
+ * error paths freed it by hand, and every other caller (symlink, readlink,
+ * unlink, stat of a /proc path, two walks in one call overwriting the slot)
+ * dropped it, so each /proc/PID lookup that did not end in an open leaked its
+ * inode (fuzz: ~5000 procfs inodes in 500 batches, found with reaos.kmtrack).
+ * Now the walk notes each one here, and the syscall's end frees every one no
+ * open took (open_refs) and nobody freed meanwhile (vfs_inode_free takes it
+ * off the list), as the grave decides for a dropped dentry's inode. */
+/* The lists and each inode's vol_task change only under vol_lock. An inode on
+ * one task's list can be freed by another task: a walk's inode is the
+ * filesystem's, and an unlink elsewhere drops it. The free took it off only
+ * its own task's list, so the walker's kept a stale pointer, and at its
+ * syscall's end freed whatever had been made at that address since: a socket's
+ * inode in use (LTP sendmsg02: a client's sendto waited on a full queue while
+ * the server unlinked and re-made the name; "kfree bad ptr ... by fput"). */
+static spinlock_t vol_lock = SPINLOCK_INIT;
+
+static void vol_remove_locked(process_t *p, vfs_inode_t *in)
+{
+	for (int i = 0; i < p->nvol; i++)
+		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; break; }
+	in->vol_task = NULL;
+}
+
+static void volatile_pending(vfs_inode_t *in)
+{
+	process_t *p = task_current();
+	if (!p || !in) return;
+	uint64_t f = spin_lock_irq(&vol_lock);
+	if (in->vol_task == NULL && p->nvol < (int)(sizeof p->vol_pending / sizeof p->vol_pending[0])) {
+		p->vol_pending[p->nvol++] = in;
+		in->vol_task = p;
+	}
+	/* already on a list (this task's, or another's that will free it), or the
+	 * list full (a syscall of 32+ walks): the rest stay the caller's, as before */
+	spin_unlock_irq(&vol_lock, f);
+}
+
+/* in is being freed: off whichever task's list holds it */
+static void volatile_forget(vfs_inode_t *in)
+{
+	uint64_t f = spin_lock_irq(&vol_lock);
+	if (in->vol_task) vol_remove_locked(in->vol_task, in);
+	spin_unlock_irq(&vol_lock, f);
+}
+
+/* At syscall exit and task exit (not at vfs_walk_done's other calls: an open
+ * that may block leaves the walk early while its syscall still uses what it
+ * resolved). */
+void vfs_task_exit(process_t *p)
+{
+	/* the list first: while p still counts as walking, the grave frees none
+	 * of what is on it */
+	vfs_volatile_release(p);
+	vfs_walk_done(p);
+}
+
+void vfs_volatile_release(process_t *p)
+{
+	for (;;) {
+		/* taken off the list under the lock: from then on no other free finds
+		 * it there, and one still on it has not been freed by anyone */
+		uint64_t vf = spin_lock_irq(&vol_lock);
+		if (!p->nvol) { spin_unlock_irq(&vol_lock, vf); break; }
+		vfs_inode_t *in = p->vol_pending[p->nvol - 1];
+		vol_remove_locked(p, in);
+		spin_unlock_irq(&vol_lock, vf);   /* not held with grave_lock: vfs_inode_free takes vol_lock */
+		uint64_t f = spin_lock_irq(&grave_lock);
+		int keep = in->open_refs != 0 || in->cached || in->in_grave;
+		spin_unlock_irq(&grave_lock, f);
+		if (p->resolved.inode == in) p->resolved.inode = NULL;
+		if (!keep) vfs_inode_free(in);
+	}
+}
+
+int vfs_dentry_is_volatile(const vfs_dentry_t *d)
+{
+	return d && d == volatile_slot();
+}
+
+/* With mflags set, gather the flags of the mount a path ends in. A path that stops
+ * at a missing name is charged to the deepest directory reached, which is where it
+ * would be created. A final symlink counts both ways: unlink acts on the link's
+ * mount, open on the target's. */
+/* With rp set (PATH_MAX bytes), also write the path the walk really took: every
+ * symlink it followed replaced by its target, "." and ".." applied after that,
+ * so a name reached through /proc/self/fd/N or any other link reads back as
+ * where it is (Linux d_path). Empty when that path did not fit. */
+static vfs_dentry_t *resolve_walk_rp(const char *path, unsigned long *mflags, char *rp);
+static vfs_dentry_t *resolve_walk(const char *path, unsigned long *mflags)
+{
+	return resolve_walk_rp(path, mflags, NULL);
+}
+
+/* rp text helpers: rp holds "" for the root, else "/a/b"; *rl is its length, -1 once it overflowed */
+static void rp_push(char *rp, int *rl, const char *name, int len)
+{
+	if (!rp || *rl < 0) return;
+	if (*rl + 1 + len >= PATH_MAX) { *rl = -1; return; }
+	rp[(*rl)++] = '/';
+	memcpy(rp + *rl, name, (size_t)len);
+	*rl += len; rp[*rl] = '\0';
+}
+static void rp_pop(char *rp, int *rl)
+{
+	if (!rp || *rl <= 0) return;
+	while (*rl > 0 && rp[*rl - 1] != '/') (*rl)--;
+	if (*rl > 0) (*rl)--;
+	rp[*rl] = '\0';
+}
+
+/* One path walk. d is where it stands. A name its directory keeps out of the
+ * dentry cache stands in volatile_dentry, and the walk owns its inode
+ * (prev_volatile) until the next step. f holds the irq flags of vfs_lock while
+ * the walk has it. */
+
+typedef struct {
+	vfs_dentry_t *d;
+	vfs_dentry_t *proc_root;   /* the task's root: ".." stops here */
+	vfs_dentry_t *root_top;    /* what is mounted on proc_root, if anything */
+	int           d_is_volatile;
+	vfs_inode_t  *prev_volatile;
+	vfs_dentry_t  volatile_dentry;
+	/* The uncached directories above the volatile slot, nearest last, kept
+	 * so that ".." and a relative symlink met below them go back the way the
+	 * walk came (Linux has a dentry for each); deeper chains forget the
+	 * farthest and fall back to dotdot_lookup or the real parent. */
+	vfs_inode_t  *vstack[WALK_VSTACK];
+	int           nv;
+	char         *rp;
+	int           rl;
+	uint64_t      f;
+	/* The mounts the walk came in through, innermost last: ".." at the root of
+	 * one of them goes back out at its mountpoint. A bind's root keeps its real
+	 * parent, so a walk that reached the same directory by its own path leaves
+	 * by that parent instead. Dentries, not mounts: an umount meanwhile cannot
+	 * free them under the walk. */
+	walk_mnt_t    mnt[WALK_MNT_MAX];
+	int           nmnt;
+	int           outside;     /* started above proc_root, at the held directory's top */
+	vfs_dentry_t *start;       /* where rp starts: that top, or proc_root */
+	int           fd_end;      /* ended on an fd link's open file: its mount's flags are fd_mflags */
+	int           keep;        /* a bind's walk: names in directories that cache nothing get
+	                            * a dentry all the same, and the last one a pin (resolve_kept) */
+	unsigned long fd_mflags;
+	uint32_t      base[4];     /* mnt_ids of the mounts on the walk's root, which mnt[] does not keep */
+	int           nbase;
+} walk_t;
+
+/* Keep dir, the volatile directory the walk is leaving downwards */
+static void walk_vpush(walk_t *w, vfs_inode_t *dir)
+{
+	if (w->nv == WALK_VSTACK) {
+		vfs_inode_free(w->vstack[0]);
+		memmove(&w->vstack[0], &w->vstack[1], sizeof(w->vstack[0]) * (WALK_VSTACK - 1));
+		w->nv--;
+	}
+	w->vstack[w->nv++] = dir;
+}
+
+/* Put the nearest kept directory back in the volatile slot, letting go of
+ * what stood there. 0: none kept. */
+static int walk_vpop(walk_t *w)
+{
+	if (!w->nv) return 0;
+	if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
+	vfs_inode_t *in = w->vstack[--w->nv];
+	w->volatile_dentry.inode = in;
+	w->volatile_dentry.child = NULL;
+	w->volatile_dentry.next  = NULL;
+	w->prev_volatile = in;
+	w->d_is_volatile = 1;
+	w->d = &w->volatile_dentry;
+	return 1;
+}
+
+static void walk_vstack_free(walk_t *w)
+{
+	while (w->nv) vfs_inode_free(w->vstack[--w->nv]);
+}
+
+/* A mount made through a bind (under_id) is seen only by walks that came in
+ * through that bind: dentries are shared between a tree and its binds, and
+ * Linux keys a mount by (parent mount, dentry). systemd mounts a private tmpfs
+ * on <bind of />/run/credentials and must still reach /run/credentials. */
+static int walk_sees(const walk_t *w, const vfs_mount_t *m)
+{
+	if (!m->under_id) return 1;
+	for (int i = 0; i < w->nmnt; i++)
+		if (w->mnt[i].id == m->under_id) return 1;
+	for (int i = 0; i < w->nbase; i++)
+		if (w->base[i] == m->under_id) return 1;
+	return 0;
+}
+
+/* The newest mount on d this walk sees. Caller holds vfs_lock. */
+static vfs_mount_t *walk_mount_on(const walk_t *w, mnt_namespace_t *ns, vfs_dentry_t *d)
+{
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->mountpoint == d && walk_sees(w, m)) return m;
+	return NULL;
+}
+
+/* A root chrooted into at a bind's root (systemd moves its copy of "/" onto "/"
+ * and chroots into it) stands inside that bind: what was mounted through it is
+ * seen from there. Caller holds vfs_lock. */
+static void walk_root_binds(walk_t *w)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	if (ns->root_view) {   /* pivot_root made a bind of a tree "/" (pivot_view) */
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->mnt_id == ns->root_view && m->root == w->proc_root &&
+			    w->nbase < (int)(sizeof w->base / sizeof w->base[0]))
+				{ w->base[w->nbase++] = m->mnt_id; break; }
+	}
+	if (w->proc_root == root_dentry) return;
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->pin_root && m->mountpoint && m->root == w->proc_root &&
+		    w->nbase < (int)(sizeof w->base / sizeof w->base[0]))
+			w->base[w->nbase++] = m->mnt_id;
+}
+
+/* follow_mounts for the walk's start (its root, or the held top), noting the
+ * mounts it passes in base. Caller holds vfs_lock. */
+static vfs_dentry_t *walk_follow_base(walk_t *w, vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *m;
+	for (int guard = 0; guard < 64 && (m = walk_mount_on(w, ns, d)); guard++) {
+		if (w->nbase < (int)(sizeof w->base / sizeof w->base[0])) w->base[w->nbase++] = m->mnt_id;
+		if (m->root == d) break;
+		d = m->root;
+	}
+	return d;
+}
+
+/* Step from d into whatever is mounted on it, as follow_mounts does, and note
+ * each mount entered. Deeper than the stack, the oldest entry goes: a mount's
+ * root still leads out through its ->parent, only a bind so far down would be
+ * left the way of its source. Caller holds vfs_lock. */
+static vfs_dentry_t *walk_enter_mounts(walk_t *w, vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *m;
+	for (int guard = 0; guard < 64 && (m = walk_mount_on(w, ns, d)); guard++) {
+		if (w->nmnt == WALK_MNT_MAX) {
+			memmove(&w->mnt[0], &w->mnt[1], sizeof(w->mnt[0]) * (WALK_MNT_MAX - 1));
+			w->nmnt--;
+		}
+		w->mnt[w->nmnt].root = m->root;
+		w->mnt[w->nmnt].mp   = d;
+		w->mnt[w->nmnt].id   = m->mnt_id;
+		w->mnt[w->nmnt].ctx  = m->pin_root && m->root != d;
+		w->nmnt++;
+		/* a use of the mount clears its MNT_EXPIRE mark, as Linux mntput;
+		 * umount's own lookup does not (mntput_no_expire) */
+		if (m->expire_mark && !task_current()->walk_keep_expire) m->expire_mark = 0;
+		if (m->root == d) break;   /* bound onto itself: entered once */
+		d = m->root;
+	}
+	return d;
+}
+
+/* Step w to "..". Caller holds vfs_lock; this may drop and retake it. */
+static void walk_dotdot(walk_t *w)
+{
+	if (w->d_is_volatile && walk_vpop(w)) {
+		rp_pop(w->rp, &w->rl);
+		return;
+	}
+	if (w->d_is_volatile && w->d->inode && w->d->inode->dotdot_lookup) {
+		/* below a no_cache directory the real parent can be many hops up */
+		vfs_inode_t *dir = w->d->inode;
+		spin_unlock_irq(&vfs_lock, w->f);
+		vfs_inode_t *up = dir->iops->lookup(dir, "..");
+		w->f = spin_lock_irq(&vfs_lock);
+		if (up) {
+			if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
+			w->prev_volatile = up;
+			w->volatile_dentry.inode = up;
+			rp_pop(w->rp, &w->rl);
+			return;
+		}
+	}
+	if (w->d_is_volatile) {
+		/* step back to real parent */
+		w->d = w->volatile_dentry.parent;
+		w->d_is_volatile = 0;
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		rp_pop(w->rp, &w->rl);
+	} else if (w->d != w->proc_root && w->d != w->root_top) {
+		/* out of each mount whose root this is, the way the walk came in */
+		vfs_dentry_t *up = w->d;
+		int n = w->nmnt;
+		while (n && up == w->mnt[n - 1].root) up = w->mnt[--n].mp;
+		if (up->parent) {
+			w->d = up->parent;
+			w->nmnt = n;
+			rp_pop(w->rp, &w->rl);
+		}
+	}
+}
+
+/* A dentry kept for the same object: as the filesystem's fresh answer in says,
+ * the same kind of file with the same inode number (a cgroup's ID, a pid). */
+static int kept_same(const vfs_dentry_t *k, const vfs_inode_t *in)
+{
+	return k->inode && !k->retired && ((k->inode->mode ^ in->mode) & 0xF000) == 0 &&
+	       k->inode->ino == in->ino;
+}
+
+/* A directory that caches nothing (cgroupfs, /proc, a sysfs list) asks its
+ * filesystem at every walk, and the answer stands in the volatile slot. A
+ * mount cannot sit there: the next walk has another slot. So a name that a
+ * mount sits on, or a mount's root, or a name above one, keeps a dentry in that
+ * directory all the same (Linux keeps a dentry for every name; kernfs's stay
+ * while a mount holds them): a walk that finds the same object again takes the
+ * kept dentry, and the mount is found (systemd binds a unit's memory.pressure
+ * over itself, MemoryPressureWatch). A bind's walk (keep) makes them; the
+ * filesystem still answers first, so a name that went is gone at once. NULL:
+ * none for in, and a keeping walk may cache in afresh (a stale dentry there,
+ * which nothing holds, made way). Caller holds vfs_lock. */
+static vfs_dentry_t *walk_kept(walk_t *w, vfs_dentry_t *d, const char *name, vfs_inode_t *in)
+{
+	vfs_dentry_t *k = dentry_child_find(d, name);
+	if (!k) {
+		/* cached for the bind: the cache may drop it once no mount holds it */
+		if (w->keep && !in->static_inode && !in->cached) in->lookup_copy = 1;
+		return NULL;
+	}
+	int held = dentry_tree_pinned(k);
+	if (kept_same(k, in) && (held || w->keep)) { lru_touch(k); return k; }
+	if (w->keep && !held) {
+		dentry_drop_name(d, name);
+		if (!in->static_inode && !in->cached) in->lookup_copy = 1;
+	}
+	return NULL;
+}
+
+/* The child called name of the directory w stands in: from the dentry cache, or
+ * looked up and cached, or, where the directory allows no caching, in the
+ * volatile slot. Caller holds vfs_lock. NULL: no such name, and the lock is
+ * dropped. */
+static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
+{
+	vfs_dentry_t *d = w->d;
+	vfs_dentry_t *child = NULL;
+
+	/* look in dentry children first (skip if parent marks children volatile) */
+	if (!w->d_is_volatile && (!d->inode || !d->inode->no_cache))
+		child = dentry_child_find(d, name);
+	if (child) {
+		lru_touch(child);
+		/* Found in dentry cache; free any prior volatile inode */
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		w->d_is_volatile = 0;
+		return child;
+	}
+
+	if (!d->inode || !d->inode->iops || !d->inode->iops->lookup) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		return NULL;
+	}
+	vfs_inode_t *dir_inode = d->inode;
+	int parent_was_volatile = w->d_is_volatile;
+	int cacheable = !parent_was_volatile && !dir_inode->no_cache, tries = 0;
+again:;
+	uint32_t seq = dentry_names_seq;
+	spin_unlock_irq(&vfs_lock, w->f);
+	/* dir_inode may equal prev_volatile — do NOT free until after lookup */
+	vfs_inode_t *in = dir_inode->iops->lookup(dir_inode, name);
+	/* The parent's volatile inode: kept for "..", else let go (lookup is done with it) */
+	if (w->prev_volatile) {
+		if (parent_was_volatile && w->prev_volatile == dir_inode) walk_vpush(w, dir_inode);
+		else vfs_inode_free(w->prev_volatile);
+		w->prev_volatile = NULL;
+	}
+	w->f = spin_lock_irq(&vfs_lock);
+	if (in && cacheable && (seq != dentry_names_seq || d->unlinking)) {
+		/* an unlink or rename ran meanwhile: the answer may name a file
+		 * that has left this name; ask again (d is real, so it stays).
+		 * Renames that never stop do not hold the walk up: past a few
+		 * tries the answer serves this walk alone, uncached. */
+		if (++tries < 8) {
+			spin_unlock_irq(&vfs_lock, w->f);
+			vfs_inode_free(in);
+			w->f = spin_lock_irq(&vfs_lock);
+			goto again;
+		}
+		cacheable = 0;
+	}
+	if (!in) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		return NULL;
+	}
+	/* A fixed name in a directory that caches nothing else (/proc/sys under
+	 * /proc): asked for every walk, as the directory wants, but kept as one
+	 * dentry, so a bind mount on it (systemd's ProtectKernelTunables=,
+	 * ProtectHostname=) is found again. */
+	if (!cacheable && !parent_was_volatile && in->dcache_ok) cacheable = 1;
+	if (!cacheable && !parent_was_volatile) {
+		vfs_dentry_t *k = walk_kept(w, d, name, in);
+		if (k) {
+			vfs_inode_free(in);
+			w->d_is_volatile = 0;
+			return k;
+		}
+		cacheable = w->keep && !dentry_child_find(d, name);   /* not over one a mount holds */
+	}
+	/* Cache only if parent is real (in dentry tree) and caching is allowed */
+	/* Cached even past the limit: _dentry_create makes room by eviction, and
+	 * the volatile slot (where chroot, bind and a chain of first-time names
+	 * do not work) stays for directories that ask for it. */
+	if (cacheable) {
+		/* Re-check: another task may have added this dentry while unlocked */
+		child = dentry_child_find(d, name);
+		if (!child) {
+			child = _dentry_create(d, name, in);
+			if (!child) {
+				vfs_inode_free(in);
+				spin_unlock_irq(&vfs_lock, w->f);
+				return NULL;
+			}
+		} else {
+			vfs_inode_free(in);
+		}
+		w->d_is_volatile = 0;
+		return child;
+	}
+	/* volatile: reuse the walk's one volatile dentry */
+	/* in->cached: keep as-is; dynamic inodes are 0 via memset; static must stay 1 */
+	w->volatile_dentry.inode   = in;
+	/* a chain of volatile hops reuses this dentry: keep the real parent */
+	w->volatile_dentry.parent  = d == &w->volatile_dentry ? w->volatile_dentry.parent : d;
+	w->volatile_dentry.child   = NULL;
+	w->volatile_dentry.next    = NULL;
+	w->volatile_dentry.name[0] = '\0';
+	w->prev_volatile = in;
+	w->d_is_volatile = 1;
+	return &w->volatile_dentry;
+}
+
+/* What an fd link of procfs names, as a copy of the open file's attributes for
+ * stat. Strictly read-only: open (vfs_open_fds_rp) and link (vfs_link) refuse
+ * it, and every attribute change through it is EPERM. */
+static int snapshot_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	(void)in; (void)a;
+	return -1;
+}
+/* the copy answers stat with all the file said, its storage too (st_blocks),
+ * not only what fits in the inode's fields */
+static int snapshot_stat(vfs_inode_t *in, vfs_stat_t *out)
+{
+	memcpy(out, in->priv, sizeof(*out));
+	return 0;
+}
+static vfs_iops_t snapshot_iops = { .setattr = snapshot_setattr, .stat = snapshot_stat };
+
+static vfs_inode_t *inode_snapshot(vfs_inode_t *src)
+{
+	vfs_stat_t st;
+	if (vfs_inode_getattr(src, &st)) return NULL;
+	vfs_inode_t *in = kmalloc(sizeof(*in));
+	if (!in) return NULL;
+	memset(in, 0, sizeof(*in));
+	vfs_stat_t *keep = kmalloc(sizeof(*keep));
+	if (!keep) { kfree(in); return NULL; }
+	memcpy(keep, &st, sizeof(*keep));
+	in->priv = keep;   /* freed with the inode (vfs_inode_free) */
+	in->ino = st.ino; in->mode = st.mode; in->nlink = st.nlink;
+	in->uid = st.uid; in->gid = st.gid; in->size = st.size; in->rdev = st.rdev;
+	in->atime = src->atime; in->mtime = src->mtime; in->ctime = src->ctime;
+	in->refcount = 1;
+	in->iops = &snapshot_iops;
+	return in;
+}
+
+/* child is an fd link of procfs (iops->link_file), met at the name ending at
+ * end. Its text is walked as any symlink's (0) when it is the absolute path the
+ * file was opened by under this same root. Otherwise, as the last name, the
+ * walk ends on a copy of the file's attributes (1): Linux follows the link to
+ * the open file itself, which a path from another root (opened before a
+ * chroot), or a socket or pipe with no path, cannot name. Caller holds
+ * vfs_lock; this drops and retakes it. -1: the walk fails, the lock dropped. */
+static int walk_fdlink(walk_t *w, vfs_dentry_t *child, const char *end)
+{
+	const char *rest = end;
+	while (*rest == '/') rest++;
+	vfs_inode_t *lin = child->inode, *in = NULL;
+	spin_unlock_irq(&vfs_lock, w->f);
+	vfs_file_t *f = lin->iops->link_file(lin);
+	int r = 0;
+	unsigned long fmf = f ? f->mnt_flags : 0;
+	if (f && !*rest && f->inode && f->inode->linkable) {
+		/* an O_TMPFILE file has no name to walk: the link is the file itself,
+		 * so linkat(AT_SYMLINK_FOLLOW) can name it (Linux); the filesystem
+		 * keeps the inode (cached), the walk only borrows it */
+		in = f->inode;
+		r = 1;
+	} else if (f && !*rest && !(f->path[0] == '/' && f->opened_root == w->proc_root)) {
+		in = f->inode ? inode_snapshot(f->inode) : NULL;
+		r = in ? 1 : -1;
+	}
+	if (f) fput(f);
+	if (r == -1) {
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		return -1;
+	}
+	w->f = spin_lock_irq(&vfs_lock);
+	if (r == 1) {
+		/* in takes the link's place: in the volatile slot, under the link's directory */
+		if (child != &w->volatile_dentry) w->volatile_dentry.parent = w->d;
+		if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
+		w->volatile_dentry.inode = in;
+		w->volatile_dentry.child = NULL;
+		w->volatile_dentry.next  = NULL;
+		w->prev_volatile = in;
+		w->d_is_volatile = 1;
+		w->d = &w->volatile_dentry;
+		w->fd_end = 1;   /* on the open file's mount, not procfs's */
+		w->fd_mflags = fmf;
+	}
+	return r;
+}
+
+/* child is a symlink met at the name ending at end, in work. Put its target in
+ * place of the names walked so far and point *pp at where the walk goes on.
+ * Caller holds vfs_lock. -1: the walk fails, and the lock is dropped. */
+static int walk_symlink(walk_t *w, vfs_dentry_t *child, char *work, const char *end,
+                        const char **pp, unsigned long *mflags, int *depth)
+{
+	if (++*depth > 40) {                    /* Linux's MAXSYMLINKS */
+		spin_unlock_irq(&vfs_lock, w->f);
+		walk_fail(ELOOP);
+		return -1;
+	}
+	if (dentry_mnt_flags(w->d) & MS_NOSYMFOLLOW) {   /* a link on a nosymfollow mount (LTP mount07) */
+		spin_unlock_irq(&vfs_lock, w->f);
+		walk_fail(ELOOP);
+		return -1;
+	}
+	if (!child->inode->iops || !child->inode->iops->readlink) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		return -1;
+	}
+	/* The mount a path is on is the one its walk ends on: the link's own
+	 * mount counts only for nosymfollow (above), as on Linux. Its flags were
+	 * added here when it was the last name, so a link on a noexec /proc
+	 * (/proc/self/fd/N, how systemd runs systemd-executor) made its target
+	 * noexec. */
+	(void)mflags;
+	char target[256];
+	/* readlink may read the disk and sleep on its lock: not under vfs_lock.
+	 * The inode stays (this walk holds its generation), as for lookup. */
+	vfs_inode_t *lin = child->inode;
+	spin_unlock_irq(&vfs_lock, w->f);
+	int lrc = lin->iops->readlink(lin, target, sizeof(target));
+	w->f = spin_lock_irq(&vfs_lock);
+	if (lrc != 0) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		if (lrc == -EACCES) walk_fail(EACCES);   /* a link one may not follow (procfs) */
+		return -1;
+	}
+	/* splice: work = target + remaining(end) */
+	int tlen = strlen(target);
+	int rlen = strlen(end);
+	if (tlen + rlen + 2 >= PATH_MAX) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		return -1;
+	}
+	/* end points into work: move the rest before the target lands */
+	if (rlen > 0) {
+		int gap = end[0] != '/';
+		memmove(work + tlen + gap, end, rlen + 1);
+		if (gap) work[tlen] = '/';
+	} else {
+		work[tlen] = '\0';
+	}
+	memcpy(work, target, tlen);
+	if (target[0] == '/') {
+		if (w->rp) { w->rl = 0; w->rp[0] = '\0'; }   /* an absolute target starts over at the root */
+		w->d = w->proc_root;
+		w->nmnt = 0;
+		if (w->outside) w->outside = 2;
+		w->start = w->proc_root;
+		*pp = work + 1;
+		w->d_is_volatile = 0;
+		/* Absolute symlink restart — free any volatile context */
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		walk_vstack_free(w);
+	} else {
+		*pp = work;
+		/* The walk goes on in the link's directory. A link that was not
+		 * cached stood in the volatile slot: its directory is real, or, when
+		 * that was volatile too, the one kept last. */
+		if (w->d != &w->volatile_dentry) {
+			w->d_is_volatile = 0;
+			if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		} else if (!walk_vpop(w)) {
+			w->d = w->volatile_dentry.parent;
+			w->d_is_volatile = 0;
+			if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		}
+	}
+	return 0;
+}
+
+/* Set w up to walk path from the task's root. *workp gets the walk's own copy of
+ * path, which symlinks rewrite. 0: vfs_lock is held (w->f). -1: no walk, and the
+ * lock is not held. */
+static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
+{
+	w->rp = rp;
+	w->rl = 0;
+	w->fd_end = 0;
+	w->fd_mflags = 0;
+	if (rp) rp[0] = '\0';
+	walk_begin();
+	w->f = spin_lock_irq(&vfs_lock);
+	if (!path || path[0] != '/' || !root_dentry) {
+		spin_unlock_irq(&vfs_lock, w->f);
+		return -1;
+	}
+
+	/* mutable work buffer so symlink splicing can rewrite the path. Heap-backed
+	 * (PATH_MAX): a stack array this large would blow the kernel stack once
+	 * overlayfs lookup re-enters this resolver. */
+	char *work = pathbuf_get();   /* the cache: a heap block per walk was a tenth of stat() */
+	if (!work) { spin_unlock_irq(&vfs_lock, w->f); return -1; }
+	int wi = 0;
+	while (wi < PATH_MAX - 1 && path[wi]) { work[wi] = path[wi]; wi++; }
+	if (path[wi]) { pathbuf_release(work); spin_unlock_irq(&vfs_lock, w->f); return -1; }
+	work[wi] = '\0';
+
+	/* chroot: an absolute path is relative to the process's own root, not the
+	 * global one. NULL ->root means it sees "/" as the global root. */
+	process_t *_cur = task_current();
+	vfs_dentry_t *_root = fs_root_of((struct process *)_cur);
+	w->proc_root = _root ? _root : root_dentry;
+
+	/* a mount's root has ->parent set to outside the mount, so a process root that
+	 * is a mountpoint is left through this dentry, not through proc_root */
+	w->nbase = 0;
+	w->nmnt = 0;
+	walk_root_binds(w);
+	w->root_top = walk_follow_base(w, w->proc_root);
+	vfs_dentry_t *top = walk_top_for(_cur, path);
+	w->outside = top != NULL;
+	w->d = top ? walk_follow_base(w, top) : w->root_top;
+	w->start = top ? top : w->proc_root;
+	w->d_is_volatile = 0;
+	w->prev_volatile = NULL;
+	w->nv = 0;
+	w->nmnt = 0;
+	*workp = work;
+	return 0;
+}
+
+/* The end of a walk: the mount flags and the path it took, for those who asked,
+ * and the volatile dentry moved out of w, which dies with the caller's frame. */
+static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long *mflags, char *rp)
+{
+	if (mflags) {
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		*mflags |= w->d && w->fd_end ? w->fd_mflags : dentry_mnt_flags(w->d ? w->d : reached);
+		spin_unlock_irq(&vfs_lock, f);
+	}
+	if (rp) {
+		if (!w->d || w->rl < 0) rp[0] = '\0';
+		else if (w->rl == 0) { rp[0] = '/'; rp[1] = '\0'; }
+	}
+	/* volatile_dentry dies with this frame; callers keep reading d->inode */
+	if (w->d == &w->volatile_dentry) {
+		volatile_pending(w->volatile_dentry.inode);
+		vfs_dentry_t *slot = volatile_slot();
+		slot->inode  = w->volatile_dentry.inode;
+		slot->parent = w->volatile_dentry.parent;
+		slot->child  = NULL;
+		slot->next   = NULL;
+		w->d = slot;
+	}
+	return w->d;
+}
+
+static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
+                                     walk_mnts_t *ms, int keep);
+static vfs_dentry_t *resolve_walk_rp(const char *path, unsigned long *mflags, char *rp)
+{
+	return resolve_walk_ms(path, mflags, rp, NULL, 0);
+}
+
+/* The path with every link resolved (PATH_MAX bytes in out), as the walk took
+ * it: 0, or -1 when there is none to give (nothing there, a generated dir). */
+int vfs_real_path(const char *path, char *out)
+{
+	out[0] = '\0';
+	vfs_dentry_t *d = resolve_walk_rp(path, NULL, out);
+	return d && out[0] == '/' ? 0 : -1;
+}
+
+/* With ms set, also the mounts the walk ended inside (for vfs_dirpos). With
+ * keep, see resolve_kept. */
+static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
+                                     walk_mnts_t *ms, int keep)
+{
+	walk_t w;
+	char *work;
+	if (ms) { ms->n = 0; ms->start = NULL; }
+	if (walk_init(&w, path, rp, &work)) return NULL;
+	w.keep = keep;
+	const char   *p = work + 1;   /* skip leading '/' */
+	int symlink_depth = 0;
+	vfs_dentry_t *reached = w.d;
+
+	while (*p) {
+		reached = w.d;
+		/* skip consecutive slashes */
+		while (*p == '/') p++;
+		if (!*p) break;
+
+		/* extract next component (null-terminated in tmp) */
+		char tmp[256];
+		int i = 0;
+		while (i < 255 && p[i] && p[i] != '/') { tmp[i] = p[i]; i++; }
+		tmp[i] = '\0';
+		const char *end = p + i;
+		if (*end && *end != '/') {              /* a name over NAME_MAX */
+			spin_unlock_irq(&vfs_lock, w.f);
+			if (w.prev_volatile) { vfs_inode_free(w.prev_volatile); w.prev_volatile = NULL; }
+			walk_fail(ENAMETOOLONG);
+			w.d = NULL; goto out;
+		}
+
+		size_t len = (size_t)i;
+		if (len == 0) break;
+
+		/* handle . and .. */
+		if (len == 1 && tmp[0] == '.') { p = end; continue; }
+		if (len == 2 && tmp[0] == '.' && tmp[1] == '.') {
+			walk_dotdot(&w);
+			p = end; continue;
+		}
+
+		/* A path component can only be resolved against a directory. Descending
+		 * into a non-directory (e.g. "/file/x") is ENOTDIR — and crucially, a
+		 * filesystem's lookup op may reinterpret the inode's private data by type
+		 * (ramfs reads it as a dir entry list), so calling it on a regular file
+		 * walks file bytes as a pointer chain and faults. Reject here. */
+		int notdir = w.d->inode && !S_ISDIR(w.d->inode->mode);
+		if (notdir || (!walk_anchored(work, end, w.outside) && !vfs_may_search(w.d->inode))) {
+			spin_unlock_irq(&vfs_lock, w.f);
+			if (notdir) walk_fail(ENOTDIR);
+			if (w.prev_volatile) { vfs_inode_free(w.prev_volatile); w.prev_volatile = NULL; }
+			w.d = NULL; goto out;
+		}
+
+		vfs_dentry_t *child = walk_lookup(&w, tmp);
+		if (!child) { w.d = NULL; goto out; }
+
+		/* follow symlinks — except magic links that are also openable
+		 * objects (nsfs-style, e.g. /proc/<pid>/ns/uts): those carry fops,
+		 * so resolve to the link itself and let open() act on the object
+		 * rather than following its text. */
+		if (S_ISLNK(child->inode->mode) && !child->inode->fops) {
+			int fr = child->inode->iops && child->inode->iops->link_file ?
+			         walk_fdlink(&w, child, end) : 0;
+			if (fr < 0) { w.d = NULL; goto out; }
+			if (fr > 0) { p = end; continue; }
+			if (walk_symlink(&w, child, work, end, &p, mflags, &symlink_depth) != 0) {
+				w.d = NULL; goto out;
+			}
+			continue;
+		}
+
+		w.d = walk_enter_mounts(&w, child);
+		rp_push(rp, &w.rl, tmp, (int)len);
+		p = end;
+	}
+
+	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
+	if (keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
+	spin_unlock_irq(&vfs_lock, w.f);
+out:
+	walk_vstack_free(&w);   /* the final inode is prev_volatile's, kept apart */
+	pathbuf_release(work);
+	if (ms) {
+		ms->n = w.d ? w.nmnt : 0;
+		ms->start = w.start;
+		memcpy(ms->mnt, w.mnt, sizeof(w.mnt[0]) * (size_t)ms->n);
+	}
+	return walk_finish(&w, reached, mflags, rp);
+}
+
+/* The cached dentry of name in dir, following neither symlinks nor mounts. NULL
+ * if dir cannot hold cached children or the name is absent. */
+vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name)
+{
+	vfs_inode_t *di = dir->inode;
+	if (!di || di->no_cache || !di->iops || !di->iops->lookup) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *c = dentry_child_find(dir, name);
+	spin_unlock_irq(&vfs_lock, f);
+	if (c) return c;
+
+	for (int tries = 0; tries < 8; tries++) {
+		uint32_t seq = __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
+		vfs_inode_t *in = di->iops->lookup(di, name);
+		if (!in) return NULL;
+		f = spin_lock_irq(&vfs_lock);
+		if (seq != dentry_names_seq || dir->unlinking) {   /* see dentry_names_seq: ask again */
+			spin_unlock_irq(&vfs_lock, f);
+			vfs_inode_free(in);
+			continue;
+		}
+		c = dentry_child_find(dir, name);
+		if (c) vfs_inode_free(in);
+		else if (!(c = _dentry_create(dir, name, in))) vfs_inode_free(in);   /* unlinked meanwhile */
+		spin_unlock_irq(&vfs_lock, f);
+		return c;
+	}
+	return NULL;
+}
+
+vfs_dentry_t *vfs_dentry_resolve(const char *path)
+{
+	return resolve_walk(path, NULL);
+}
+
+static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx);
+
+int vfs_path_mount_root(const char *path, uint32_t *mnt_id)
+{
+	*mnt_id = 0;
+	uint32_t view;
+	vfs_dentry_t *d = resolve_ctx(path, &view);
+	if (!d) return -1;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	/* the mount holding d in the view the walk ended in, as an open of it is counted in */
+	vfs_mount_t *m = mnt_prop_holder(ns, d, view, NULL);
+	if (m) *mnt_id = m->mnt_id;
+	int root = m && m->root == d;
+	spin_unlock_irq(&vfs_lock, f);
+	return root;
+}
+
+int vfs_file_mount_root(vfs_file_t *f, uint32_t *mnt_id)
+{
+	vfs_mount_t *m = f->mnt;
+	*mnt_id = m ? m->mnt_id : 0;
+	return m && m->root && m->root->inode == f->inode;
+}
+
+/* Split an absolute path into its parent directory and final component. Returns
+ * a kmalloc'd copy of the parent dir (caller frees) and points *name at the last
+ * component within the original path. NULL on OOM. The parent can be up to
+ * PATH_MAX, so it cannot live in a fixed stack buffer (kernel-stack overflow). */
+static char *vfs_parent_alloc(const char *path, const char **name)
+{
+	int len = (int)strlen(path);
+	const char *slash = path + (len > 0 ? len - 1 : 0);
+	while (slash > path && *slash != '/') slash--;
+	int dlen = (int)(slash - path);
+	char *dir = kmalloc_buf(PATH_MAX);
+	if (!dir) return NULL;
+	if (dlen == 0) { dir[0] = '/'; dir[1] = '\0'; }
+	else           { memcpy(dir, path, (size_t)dlen); dir[dlen] = '\0'; }
+	if (name) *name = slash + 1;
+	return dir;
+}
+
+/* inotify works by path: a watch on path hears its events unnamed, a watch on
+ * its directory hears them with the name (kernel/sys/syscall_event.c). */
+static void vfs_canon_path(const char *in, char *out, size_t outsz);
+static void vfs_notify(const char *path, uint32_t mask, int isdir)
+{
+	if (!vfs_inotify_hook || !vfs_inotify_users || !path || path[0] != '/') return;
+	if (isdir) mask |= IN_ISDIR;
+	char *canon = kmalloc_buf(PATH_MAX);   /* "dir/." names dir, not "." in it */
+	if (!canon) return;
+	vfs_canon_path(path, canon, PATH_MAX);
+	vfs_inotify_hook(canon, mask, NULL);
+	const char *name;
+	char *dir = vfs_parent_alloc(canon, &name);
+	if (dir && *name) vfs_inotify_hook(dir, mask, name);
+	kfree(dir);
+	kfree(canon);
+}
+
+static void notify_file(vfs_file_t *f, uint32_t mask)
+{
+	if (vfs_inotify_users && f && f->inode && f->path[0] == '/')
+		vfs_notify(f->path, mask, S_ISDIR(f->inode->mode));
+}
+
+/* ── filesystem type registry ────────────────────────────── */
+
+typedef struct vfs_fstype {
+	const char        *name;
+	int               (*fill)(vfs_mount_t *mnt, void *data);
+	struct vfs_fstype *next;
+} vfs_fstype_t;
+
+static vfs_fstype_t *fstype_list = NULL;
+
+/* Is fstype a filesystem this kernel has (what /proc/filesystems lists)? */
+int vfs_fstype_known(const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int known = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft && !known; ft = ft->next)
+		known = strcmp(ft->name, name) == 0;
+	spin_unlock_irq(&vfs_lock, f);
+	return known;
+}
+
+void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *))
+{
+	vfs_fstype_t *ft = kmalloc(sizeof(*ft));
+	if (!ft) return;
+	ft->name = name;
+	ft->fill = fill;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	ft->next    = fstype_list;
+	fstype_list = ft;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+const char *vfs_fstype_name(int idx)
+{
+	vfs_fstype_t *ft = fstype_list;
+	for (int i = 0; ft && i < idx; i++) ft = ft->next;
+	return ft ? ft->name : NULL;
+}
+
+/* Position of name in the list vfs_fstype_name walks (what /proc/filesystems
+ * shows, in the same order), or -1. For sysfs(2). */
+int vfs_fstype_index(const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int idx = -1, i = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next, i++)
+		if (strcmp(ft->name, name) == 0) { idx = i; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return idx;
+}
+
+int vfs_fstype_count(void)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int n = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next) n++;
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
+/* ── mount namespaces ──────────────────────────────────────── */
+
+/* MNT_NS_INIT_INO (Linux 6.18 nsfs.h): systemd 262 tells the initial mount
+ * namespace by it, and machine-id-commit's switch back failed with EUCLEAN */
+mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xEFFFFFF8UL, .mounts = NULL };
+
+/* Where a filesystem type is mounted, in every mount namespace: the paths, each
+ * once, NUL-separated in out (cap bytes); their count. For a filesystem that
+ * announces changes to inotify by path (cgroup.events), as Linux's fsnotify
+ * reaches a watch whichever mount it was made through. */
+int vfs_mount_paths_of(const char *fstype, char *out, int cap)
+{
+	int used = 0, n = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (mnt_namespace_t *ns = &init_mnt_ns; ns; ns = ns->ns_next)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+			if (!m->fstype || strcmp(m->fstype, fstype) || !m->mnt_path[0]) continue;
+			int dup = 0;
+			for (int p = 0; p < used && !dup; p += (int)strlen(out + p) + 1) dup = !strcmp(out + p, m->mnt_path);
+			int l = (int)strlen(m->mnt_path);
+			if (dup || used + l + 1 > cap) continue;
+			memcpy(out + used, m->mnt_path, (size_t)l + 1);
+			used += l + 1;
+			n++;
+		}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
+/* every table, for umount_one: a dentry's pins come from all of them. Caller
+ * holds vfs_lock. */
+static void mnt_ns_link(mnt_namespace_t *ns)
+{
+	ns->ns_next = init_mnt_ns.ns_next;
+	init_mnt_ns.ns_next = ns;
+}
+
+static void mnt_ns_unlink(mnt_namespace_t *ns)
+{
+	for (mnt_namespace_t **pp = &init_mnt_ns.ns_next; *pp; pp = &(*pp)->ns_next)
+		if (*pp == ns) { *pp = ns->ns_next; return; }
+}
+static spinlock_t mntns_lock = SPINLOCK_INIT;
+
+mnt_namespace_t *current_mnt_ns(void)
+{
+	process_t *p = task_current();
+	return (p && p->mnt_ns) ? p->mnt_ns : &init_mnt_ns;
+}
+
+mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns)
+{
+	if (!ns) ns = &init_mnt_ns;
+	if (ns != &init_mnt_ns) {
+		uint64_t f = spin_lock_irq(&mntns_lock);
+		ns->refcount++;
+		spin_unlock_irq(&mntns_lock, f);
+	}
+	return ns;
+}
+
+/* ns's root, held for a task to stand in (setns) or a copy of the table */
+vfs_dentry_t *mnt_ns_root_get(mnt_namespace_t *ns)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *r = ns ? ns->root : NULL;
+	if (r) vfs_root_dup(r);   /* held by ns already: not retired for good */
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
+/* pivot_root made root the "/" of ns (root held by the caller as its own) */
+void mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root)
+{
+	if (root) vfs_root_dup(root);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *was = ns->root;
+	ns->root = root;
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_root_put(was);
+}
+
+mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner)
+{
+	if (!old) old = &init_mnt_ns;
+	mnt_namespace_t *ns = kmalloc(sizeof(*ns));
+	if (!ns) return NULL;
+	ns->refcount = 1;
+	ns->inum     = ns_inum_alloc();
+	ns->mounts   = NULL;
+	ns->event    = 0;
+	ns->root     = mnt_ns_root_get(old);
+	ns->owner    = user_ns_get(owner);
+	ns->root_view = old->root_view;   /* the copies keep their mnt_ids */
+	/* for a less trusted owner the shared mounts are copied as slaves: mount
+	 * events reach the copy, none go back (Linux CL_SHARED_TO_SLAVE) */
+	int to_slave = ns->owner != (old->owner ? old->owner : &init_user_ns);
+	/* copy the mount entries; the underlying filesystems stay shared. Order is
+	 * kept: stacked mounts resolve newest first, and teardown runs the same way. */
+	vfs_mount_t **tail = &ns->mounts;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = old->mounts; m; m = m->next) {
+		vfs_mount_t *nm = kmalloc(sizeof(*nm));
+		if (!nm) continue;
+		*nm = *m;
+		nm->fstype = nm->fstype_name;   /* re-point to this copy's own buffer */
+		if (nm->get_sb) nm->get_sb(nm->priv);   /* shared sb gains a reference */
+		if (nm->bdev) block_get(nm->bdev);
+		if (nm->mountpoint) nm->mountpoint->pins++;
+		if (nm->pin_root)   nm->root->pins++;
+		if (to_slave && nm->prop_group) { nm->prop_master = nm->prop_group; nm->prop_group = 0; }
+		nm->next = NULL;
+		*tail    = nm;
+		tail     = &nm->next;
+	}
+	mnt_ns_link(ns);
+	spin_unlock_irq(&vfs_lock, f);
+	return ns;
+}
+
+static void mount_release(vfs_mount_t *m)
+{
+	if (m->bdev) block_put(m->bdev);
+	kfree(m);
+}
+
+/* The entry itself, out of its table; whatever filesystem it showed is the
+ * caller's business. A file opened through it (a namespace's last process gone,
+ * the boot root after pivot_root) still points here: the last close frees it. */
+static void mount_free(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->gone = 1;
+	int now = !m->files;
+	spin_unlock_irq(&vfs_lock, f);
+	if (now) mount_release(m);
+}
+
+void mnt_ns_put(mnt_namespace_t *ns)
+{
+	if (!ns || ns == &init_mnt_ns) return;
+	uint64_t f = spin_lock_irq(&mntns_lock);
+	int last = (--ns->refcount == 0);
+	spin_unlock_irq(&mntns_lock, f);
+	if (!last) return;
+	f = spin_lock_irq(&vfs_lock);
+	mnt_ns_unlink(ns);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) mnt_prop_leave(m);
+	spin_unlock_irq(&vfs_lock, f);
+	/* Unpin the whole table first: a mount here may sit on a dentry of another. */
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+		if (m->mountpoint) vfs_dentry_unpin(m->mountpoint);
+		if (m->pin_root)   vfs_dentry_unpin(m->root);
+	}
+	for (vfs_mount_t *m = ns->mounts, *nx; m; m = nx) {
+		nx = m->next;
+		/* with no get_sb the superblock is not counted, and other tables may hold it */
+		if (m->get_sb && m->kill_sb) m->kill_sb(m->priv);
+		mount_free(m);
+	}
+	vfs_root_put(ns->root);
+	user_ns_put(ns->owner);
+	kfree(ns);
+}
+
+/* The newest mount on d in ns, or NULL. Caller holds vfs_lock. */
+static vfs_mount_t *mount_on(mnt_namespace_t *ns, vfs_dentry_t *d)
+{
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->mountpoint == d) return m;
+	return NULL;
+}
+
+/* If d is a mountpoint in ns, return the mount's root (following stacked
+ * mounts). Caller holds vfs_lock. */
+static vfs_dentry_t *follow_mounts_in(mnt_namespace_t *ns, vfs_dentry_t *d)
+{
+	vfs_mount_t *m;
+	/* a bind of d onto itself (systemd's read-only binds) leads back to d */
+	for (int guard = 0; guard < 64 && (m = mount_on(ns, d)) && m->root != d; guard++) d = m->root;
+	return d;
+}
+
+static vfs_dentry_t *follow_mounts(vfs_dentry_t *d)
+{
+	return follow_mounts_in(current_mnt_ns(), d);
+}
+
+int vfs_mount(const char *path, const char *fstype, void *data)
+{
+	return vfs_mount_flags(path, fstype, data, 0);
+}
+
+/* What /proc/mounts names as the source: what mount(2) was given, else the
+ * disk under it as a path, else the type (the kernel's own mounts: "proc") */
+static void mount_set_source(vfs_mount_t *m, const char *source, void *data)
+{
+	const char *pre = "", *name = source;
+	if (!name && data && block_is_device(data)) { pre = "/dev/"; name = ((block_device_t *)data)->name; }
+	if (!name) name = m->fstype_name;
+	size_t a = strlen(pre), b = strlen(name);
+	if (a + b >= sizeof(m->source)) b = sizeof(m->source) - 1 - a;
+	memcpy(m->source, pre, a);
+	memcpy(m->source + a, name, b);
+	m->source[a + b] = '\0';
+}
+
+/* A filled mount of fstype with no place in any tree yet; NULL on failure. */
+static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags,
+                                const char *source)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+
+	int (*fill)(vfs_mount_t *, void *) = NULL;
+	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next) {
+		if (strcmp(ft->name, fstype) == 0) {
+			fill = ft->fill;
+			break;
+		}
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	if (!fill) return NULL;
+
+	vfs_mount_t *mnt = kmalloc(sizeof(*mnt));
+	if (!mnt) return NULL;
+	/* Own the fstype string: callers may pass a stack buffer (userspace mount(2)
+	 * via syscall) as well as static literals (kernel mounts). */
+	int _fl = 0; while (fstype && fstype[_fl] && _fl < 31) { mnt->fstype_name[_fl] = fstype[_fl]; _fl++; }
+	mnt->fstype_name[_fl] = '\0';
+	mnt->fstype     = mnt->fstype_name;
+	mnt->flags      = flags;
+	{ int _p = 0; while (path && path[_p] && _p < 255) { mnt->mnt_path[_p] = path[_p]; _p++; } mnt->mnt_path[_p] = '\0'; }
+	mnt->priv       = data;
+	mnt->kill_sb    = NULL;
+	mnt->get_sb     = NULL;
+	mnt->busy       = NULL;
+	mnt->pin_root   = 0;
+	mnt->ro_lock    = 0;
+	mnt->path_root  = NULL;
+	mnt->mountpoint = NULL;
+	mnt->root       = NULL;
+	mnt->next       = NULL;
+	mnt->bdev       = NULL;
+	mnt->expire_mark = 0;
+	mnt->files      = 0;
+	mnt->gone       = 0;
+	mnt->mnt_id     = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	mnt->under_id   = 0;
+	mnt->prop_group = mnt->prop_master = 0;
+	mnt->unbindable = 0;
+	/* a disk's filesystem goes by the disk's number, as on Linux (st_dev 8:3),
+	 * which lsblk and findmnt match the mount table against; a second mount
+	 * of it shares it, the filesystem's fill may say so too (ext2) */
+	if (data && block_is_device(data) && ((block_device_t *)data)->devno) {
+		uint32_t dn = ((block_device_t *)data)->devno;
+		mnt->sdev = SDEV_MKDEV(dn >> 8, dn & 0xff);
+	} else {
+		mnt->sdev = __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	}
+	mount_set_source(mnt, source, data);
+
+	if (fill(mnt, data) != 0) { kfree(mnt); return NULL; }
+	if (data && block_is_device(data)) {
+		mnt->bdev = data;
+		block_get(data);
+	}
+	return mnt;
+}
+
+/* path's dentry, as vfs_dentry_resolve, and in *ctx the innermost bind the walk
+ * came in through (its mnt_id, 0 if none): a mount made there is that bind's
+ * (vfs_mount_t.under_id) */
+static vfs_dentry_t *resolve_ctx_keep(const char *path, uint32_t *ctx, int keep)
+{
+	walk_mnts_t *ms = kmalloc(sizeof(*ms));
+	*ctx = 0;
+	if (!ms) return NULL;
+	ms->n = 0;
+	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms, keep);
+	if (d) *ctx = walk_view(ms);
+	kfree(ms);
+	if (keep && vfs_dentry_is_volatile(d)) d = NULL;   /* nothing to keep it in (a bare fd link) */
+	return d;
+}
+
+static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx)
+{
+	return resolve_ctx_keep(path, ctx, 0);
+}
+
+/* What a bind mounts or mounts on: path's dentry, made and kept in the cache
+ * where its directory caches nothing (walk_kept), and pinned for the caller,
+ * who lets go with vfs_dentry_unpin once its mount holds it. NULL: no such
+ * name, or one that has no dentry to keep. */
+vfs_dentry_t *vfs_dentry_resolve_kept(const char *path)
+{
+	uint32_t ctx;
+	return resolve_ctx_keep(path, &ctx, 1);
+}
+
+int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags)
+{
+	return vfs_mount_src(path, fstype, data, flags, NULL);
+}
+
+/* vfs_mount_flags, naming the source /proc/mounts shows (NULL: the default) */
+int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
+                  const char *source)
+{
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source);
+	if (!mnt) return -1;
+
+	mnt_namespace_t *mns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (strcmp(path, "/") == 0) {
+		root_dentry = mnt->root;
+	} else {
+		spin_unlock_irq(&vfs_lock, f);
+		uint32_t ctx;
+		vfs_dentry_t *mp = resolve_ctx(path, &ctx);
+		f = spin_lock_irq(&vfs_lock);
+		mnt->under_id = ctx;
+		if (!mp || vfs_dentry_is_volatile(mp)) {
+			spin_unlock_irq(&vfs_lock, f);
+			mount_free(mnt);
+			return -1;
+		}
+		mnt->mountpoint  = mp;
+		mnt->orig_inode  = mp->inode;
+		mp->pins++;
+		/* No inode splice: path resolution follows mounts per-namespace
+		 * (follow_mounts). Point the mounted root's parent at the
+		 * mountpoint's parent so ".." crosses back out of the mount. */
+		if (mnt->root) mnt->root->parent = mp->parent;
+		mnt->path_root = my_root();   /* path is from the caller's root */
+	}
+	mnt->next   = mns->mounts;
+	mns->mounts = mnt;
+	mnt_prop_attach(mns, mnt);
+	spin_unlock_irq(&vfs_lock, f);
+	return 0;
+}
+
+/* The root file system from a disk (root=, kernel/rootfs.c): it becomes "/"
+ * for every task walking from the boot root, as Linux's prepare_namespace
+ * moves the mount onto / and chroots there. The boot ramfs and what is mounted
+ * on it leave the table: nothing walks to them from the new root, and
+ * /proc/mounts would list them as hanging from it. Their entries stay
+ * allocated, as Linux keeps rootfs underneath. Boot only, before init. */
+int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source)
+{
+	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source);
+	if (!mnt) return -1;
+	mnt_namespace_t *mns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	boot_mounts = mns->mounts;
+	mnt->next   = NULL;
+	mns->mounts = mnt;
+	root_dentry = mnt->root;
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed();
+	return 0;
+}
+
+/* Mount on the dentry mp in ns, which need not be the caller's namespace. path
+ * names mp as ns sees it, for /proc/mounts-style lookups only. */
+vfs_mount_t *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
+                          const char *fstype, void *data, unsigned long flags)
+{
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL);
+	if (!mnt) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt->mountpoint = mp;
+	mnt->orig_inode = mp->inode;
+	mp->pins++;
+	if (mnt->root) mnt->root->parent = mp->parent;
+	mnt->next  = ns->mounts;
+	ns->mounts = mnt;
+	spin_unlock_irq(&vfs_lock, f);
+	return mnt;
+}
+
+/* Point m at dentry d of a tree the caller's namespace mounts: the dentry stays
+ * while m does, and a superblock that counts references stays with it, so the
+ * tree outlives its original mount. */
+static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->root = d;
+	m->pin_root = 1;
+	d->pins++;
+	vfs_mount_t *src = NULL;
+	for (vfs_dentry_t *c = d; c && !src; c = c->parent)
+		for (vfs_mount_t *i = ns->mounts; i; i = i->next)
+			if (i->root == c) { src = i; break; }
+	if (src && src->get_sb) {
+		m->priv    = src->priv;
+		m->get_sb  = src->get_sb;
+		m->kill_sb = src->kill_sb;
+		m->busy    = src->busy;
+		m->get_sb(m->priv);
+	}
+	m->sdev = src ? src->sdev : __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	m->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	if (src) memcpy(m->source, src->source, sizeof(m->source));   /* Linux: a bind shows its source's device */
+	else mount_set_source(m, NULL, NULL);
+	if (src && src->bdev) {                /* a bind keeps the disk in use as well */
+		m->bdev = src->bdev;
+		block_get(m->bdev);
+	}
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+static const char *dentry_fstype_locked(vfs_dentry_t *d);
+
+/* A bind mount is of the filesystem it shows, as Linux's (path->mnt's sb):
+ * statfs and mountinfo give that type. It was "bind", read as ramfs: systemd's
+ * sandbox binds /sys/fs/cgroup read-only, logind's statfs there saw no cgroup2,
+ * and every ReleaseSession failed with ENOMEDIUM, sessions piling up. */
+static void bind_type_from(vfs_mount_t *m, vfs_dentry_t *dir)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	const char *t = dentry_fstype_locked(dir);
+	int n = 0;
+	if (t) while (t[n] && n < (int)sizeof(m->fstype_name) - 1) { m->fstype_name[n] = t[n]; n++; }
+	else { memcpy(m->fstype_name, "bind", 5); n = 4; }
+	m->fstype_name[n] = '\0';
+	spin_unlock_irq(&vfs_lock, f);
+	m->fstype = m->fstype_name;
+}
+
+/* Mount the existing directory dir, from the caller's view, in ns. mp is where:
+ * NULL when dir is already there, and the entry then only claims the subtree for
+ * flags, as mnt_ns_rooted does for the whole view. */
+int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const char *path,
+             unsigned long flags)
+{
+	vfs_mount_t *m = kmalloc(sizeof(*m));
+	if (!m) return -ENOMEM;
+	memset(m, 0, sizeof(*m));
+	bind_type_from(m, dir);
+	m->flags  = flags;
+	int l = 0;
+	while (path[l] && l < 255) { m->mnt_path[l] = path[l]; l++; }
+	if (mp && ns == current_mnt_ns() && path[0] == '/') resolve_ctx(path, &m->under_id);
+	mount_hold_tree(m, dir);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_prop_bind_from(m, mnt_prop_holder(current_mnt_ns(), dir, 0, m));
+	if (mp) {
+		m->mountpoint = mp;
+		m->orig_inode = mp->inode;
+		mp->pins++;
+		if (ns == current_mnt_ns()) m->path_root = my_root();   /* path as the caller named it */
+	}
+	m->next = ns->mounts;
+	ns->mounts = m;
+	mnt_prop_attach(ns, m);
+	spin_unlock_irq(&vfs_lock, f);
+	return 0;
+}
+
+/* mount(MS_MOVE): the mount whose root src names goes to target, its mounts
+ * below with it (their paths renamed). Linux's do_move_mount without peer
+ * groups: src must be a mount point, not the root (EINVAL), and target not
+ * inside the tree being moved (ELOOP). REaOS took MS_MOVE and did nothing (LTP mount06). */
+int vfs_move_mount(const char *src, const char *target)
+{
+	vfs_dentry_t *root = vfs_dentry_resolve(src);
+	uint32_t ctx;
+	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
+	if (!root || !mp || !mp->inode) return -ENOENT;
+	if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *prev = NULL, *m = ns->mounts;
+	while (m && !(m->root == root && m->mountpoint)) { prev = m; m = m->next; }
+	int bad = m ? 0 : -EINVAL;
+	char old[256];
+	size_t ol = m ? strlen(m->mnt_path) : 0;
+	if (m) memcpy(old, m->mnt_path, ol + 1);
+	size_t tl = strlen(target);
+	/* into its own tree (ELOOP), judged by the mount tree as Linux does, not
+	 * by dentries: a bind of "/" shares "/"'s dentries, and moving it onto
+	 * "/" (systemd's mount_move_root up to v253) is no loop */
+	if (!bad && strncmp(target, old, ol) == 0 && (target[ol] == '\0' || target[ol] == '/' || (ol == 1 && old[0] == '/')))
+		bad = -ELOOP;
+	/* one under a shared parent stays: its peers' copies could not follow (Linux do_move_mount) */
+	vfs_mount_t *was_under = m ? mnt_prop_holder(ns, m->mountpoint, m->under_id, m) : NULL;
+	if (!bad && was_under && was_under->prop_group) bad = -EINVAL;
+	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
+	for (vfs_mount_t *n = ns->mounts; n; n = n->next) {   /* the mounts below go with it */
+		if (n == m || strncmp(n->mnt_path, old, ol) != 0 || n->mnt_path[ol] != '/') continue;
+		size_t rest = strlen(n->mnt_path + ol);
+		if (tl + rest >= sizeof n->mnt_path) continue;
+		memmove(n->mnt_path + tl, n->mnt_path + ol, rest + 1);
+		memcpy(n->mnt_path, target, tl);
+	}
+	size_t i = 0;
+	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
+	m->mnt_path[i] = 0;
+	m->mountpoint->pins--;
+	m->mountpoint = mp;
+	m->orig_inode = mp->inode;
+	mp->pins++;
+	m->path_root = my_root();
+	m->under_id = ctx == m->mnt_id ? 0 : ctx;
+	if (prev) {   /* on top of whatever is mounted there already: first in the table */
+		prev->next = m->next;
+		m->next = ns->mounts;
+		ns->mounts = m;
+	}
+	mnt_prop_attach(ns, m);
+	spin_unlock_irq(&vfs_lock, f);
+	fs_move_cwds(fs_root_of(task_current()), ns, old, target);   /* the cwds inside go with it */
+	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+/* ── detached mounts: the new mount API (fsmount, open_tree, move_mount) ──
+ * A mount made by fsmount() or cloned by open_tree() belongs to no table: the
+ * files that name it (the fd fsmount returns, the fs context that made it)
+ * keep it, and a lookup through such an fd starts at its root (the root has no
+ * parent, so vfs_file_dirpath makes it the walk's top). move_mount() puts it
+ * in the caller's table; if its last holder goes first, the filesystem goes
+ * with it, as Linux's dissolve_on_fput. */
+static vfs_mount_t *mount_rooted_on(const char *path, vfs_dentry_t *top);
+static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                        unsigned long mflags, int opath, int tmpfile, const char *path,
+                        const char *rp, walk_mnts_t *msp);
+
+static void detached_link(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->detached = 1;
+	m->next = detached_mounts;
+	detached_mounts = m;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+/* off the detached list (vfs_lock held) */
+static void detached_unlink(vfs_mount_t *m)
+{
+	for (vfs_mount_t **pp = &detached_mounts; *pp; pp = &(*pp)->next)
+		if (*pp == m) { *pp = m->next; break; }
+	m->next = NULL;
+	m->detached = 0;
+}
+
+vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
+                                    const char *source)
+{
+	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source);
+	if (!m) return NULL;
+	if (!m->root) { mount_release(m); return NULL; }
+	detached_link(m);
+	return m;
+}
+
+/* open_tree(OPEN_TREE_CLONE): the tree at path as a detached bind. Mounts are
+ * kept per dentry, so those below it show through it, recursive or not (as
+ * mount --bind here). */
+vfs_mount_t *vfs_mount_clone_detached(const char *path, unsigned long flags)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve_kept(path);
+	if (!d) return NULL;
+	vfs_mount_t *m = d->inode ? vfs_mount_clone_detached_at(d, flags) : NULL;
+	vfs_dentry_unpin(d);
+	return m;
+}
+
+vfs_mount_t *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags)
+{
+	vfs_mount_t *m = kmalloc(sizeof(*m));
+	if (!m) return NULL;
+	memset(m, 0, sizeof(*m));
+	bind_type_from(m, d);
+	m->flags = flags;
+	mount_hold_tree(m, d);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_prop_bind_from(m, mnt_prop_holder(current_mnt_ns(), d, 0, m));
+	spin_unlock_irq(&vfs_lock, f);
+	detached_link(m);
+	return m;
+}
+
+void vfs_mount_hold(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+void vfs_mount_put(vfs_mount_t *m)
+{
+	mount_unhold(m);
+}
+
+/* the last holder of a mount never attached: its filesystem goes, as umount */
+static void mount_detached_drop(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (!m->detached || m->files) { spin_unlock_irq(&vfs_lock, f); return; }   /* attached meanwhile */
+	detached_unlink(m);
+	if (m->pin_root && m->root) m->root->pins--;   /* the clone's hold on its tree */
+	void (*kill_sb)(void *) = m->kill_sb;
+	void *priv = m->priv;
+	spin_unlock_irq(&vfs_lock, f);
+	if (kill_sb) kill_sb(priv);
+	mount_free(m);
+}
+
+/* An O_PATH directory fd on m's root, holding m (fsmount's and open_tree's result) */
+int vfs_mount_fd(vfs_mount_t *m, int cloexec)
+{
+	process_t *p = task_current();
+	if (!p || !p->fds || !m->root || !m->root->inode) return -EINVAL;
+	walk_mnts_t ms;
+	memset(&ms, 0, sizeof ms);
+	int flags = O_PATH | (S_ISDIR(m->root->inode->mode) ? O_DIRECTORY : 0);
+	int fd = open_install(p->fds, m->root, m->root->inode, flags, m->flags, 1, 0, "/", NULL, &ms);
+	if (fd < 0) return fd;
+	vfs_file_t *f = fd_get_raw(p->fds, fd);   /* O_PATH: fd_get would not give it */
+	if (f) {
+		uint64_t fl = spin_lock_irq(&vfs_lock);
+		vfs_mount_t *old = f->mnt;
+		f->mnt = m;
+		m->files++;
+		f->sdev = m->sdev;
+		spin_unlock_irq(&vfs_lock, fl);
+		if (old) mount_unhold(old);
+	}
+	fd_set_cloexec(p->fds, fd, cloexec ? 1 : 0);
+	return fd;
+}
+
+static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target);
+
+/* move_mount() of a detached mount onto target (an absolute, resolved path):
+ * into the caller's table, as mount(2) would have put it. */
+int vfs_mount_attach(vfs_mount_t *m, const char *target)
+{
+	uint32_t ctx;
+	vfs_dentry_t *mp = resolve_ctx_keep(target, &ctx, 1);
+	if (!mp) return -ENOENT;
+	int r = vfs_mount_attach_at(m, mp, ctx, target);
+	vfs_dentry_unpin(mp);
+	return r;
+}
+
+static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target)
+{
+	if (!mp->inode) return -ENOENT;
+	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (!m->detached) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }   /* attached already */
+	detached_unlink(m);
+	m->under_id = ctx;
+	m->mountpoint = mp;
+	m->orig_inode = mp->inode;
+	mp->pins++;
+	if (!m->pin_root) m->root->parent = mp->parent;   /* ".." crosses back out, as vfs_mount_src */
+	size_t i = 0;
+	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
+	m->mnt_path[i] = 0;
+	m->path_root = my_root();
+	m->next = ns->mounts;
+	ns->mounts = m;
+	mnt_prop_attach(ns, m);
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+/* The mount whose root path is in the caller's namespace, held (vfs_mount_put) */
+vfs_mount_t *vfs_mount_rooted(const char *path)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);
+	if (!top) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_rooted_on(path, top);
+	if (m) m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+	return m;
+}
+
+/* mount_setattr / fsconfig(RECONFIGURE): the mount flags set and cleared, as a
+ * remount: read-only is EBUSY while a file through it is open for writing,
+ * and a mount locked read-only stays so. */
+int vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if ((set & MS_RDONLY) && !(m->flags & MS_RDONLY) && __atomic_load_n(&m->writers, __ATOMIC_ACQUIRE)) {
+		spin_unlock_irq(&vfs_lock, f);
+		return -EBUSY;
+	}
+	m->flags = (m->flags & ~clr) | set | (m->ro_lock ? MS_RDONLY : 0);
+	spin_unlock_irq(&vfs_lock, f);
+	return 0;
+}
+
+/* mount_setattr(AT_RECURSIVE): m and every mount of the caller's namespace
+ * below it, all or none (a read-only one with a writer is EBUSY first) */
+int vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long clr)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	size_t l = strlen(m->mnt_path);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (int pass = 0; pass < 2; pass++) {
+		for (vfs_mount_t *o = ns->mounts; o; o = o->next) {
+			int below = o == m || (l && strncmp(o->mnt_path, m->mnt_path, l) == 0 &&
+			                       (o->mnt_path[l] == '/' || (l == 1 && m->mnt_path[0] == '/')));
+			if (!below) continue;
+			if (pass == 0) {
+				if ((set & MS_RDONLY) && !(o->flags & MS_RDONLY) && __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE)) {
+					spin_unlock_irq(&vfs_lock, f);
+					return -EBUSY;
+				}
+			} else {
+				o->flags = (o->flags & ~clr) | set | (o->ro_lock ? MS_RDONLY : 0);
+			}
+		}
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return 0;
+}
+
+/* The mount pivot_root makes "/": when it is a bind of a tree (systemd binds
+ * "/" at a staging place, builds the service's mounts through it, then
+ * pivot_root(".", ".")), the mounts made through it (under_id) must stay seen
+ * from the new root, whose dentry may be the boot root's own: it becomes the
+ * namespace's root view (walk_root_binds). With put_old the new root itself
+ * the old root lies on top of the new one, as Linux stacks it: first in the
+ * table, so umount(".") takes it and leaves the new root. Caller holds
+ * vfs_lock. */
+static void pivot_view(mnt_namespace_t *ns, const void *old_root, const void *new_root,
+                       const char *knew, int stacked)
+{
+	vfs_mount_t *r = mount_rooted_on(knew, (vfs_dentry_t *)new_root);
+	ns->root_view = r && r->pin_root && r->mountpoint && r->root != r->mountpoint ? r->mnt_id : 0;
+	if (!stacked || !r) return;
+	vfs_mount_t **pp = &ns->mounts;
+	while (*pp) {
+		vfs_mount_t *m = *pp;
+		if (m != r && m->root == old_root && pp != &ns->mounts) {
+			*pp = m->next;
+			m->next = ns->mounts;
+			ns->mounts = m;
+			continue;
+		}
+		pp = &m->next;
+	}
+}
+
+/* Linux pivot_root: the new root's mount becomes "/" and the old root's tree
+ * goes to put_old. The mounts whose paths were written from old_root follow:
+ * those at or below knew lose that prefix, the rest gain put_old's place under
+ * the new root (none when put_old is new_root itself, as pivot_root(".", ".")
+ * leaves the old tree stacked on "/"). */
+void vfs_pivot_paths(const void *old_root, const void *new_root, const char *knew, const char *kold)
+{
+	if (!old_root) old_root = root_dentry;   /* no root of its own: the boot root */
+	size_t nl = strlen(knew);
+	if (nl == 1) nl = 0;                    /* knew "/": nothing to strip */
+	const char *q = kold + nl;              /* put_old as the new root names it */
+	size_t ql = strlen(q);
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	pivot_view(ns, old_root, new_root, knew, !ql);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+		if (m->path_root != old_root || m->mnt_path[0] != '/') continue;
+		char *p = m->mnt_path;
+		size_t pl = strlen(p);
+		if (strncmp(p, knew, nl) == 0 && (p[nl] == '/' || p[nl] == '\0')) {
+			if (pl == nl) { p[0] = '/'; p[1] = '\0'; }
+			else memmove(p, p + nl, pl - nl + 1);
+		} else if (ql && ql + pl < sizeof m->mnt_path) {
+			if (pl == 1) p[0] = '\0', pl = 0;    /* "/" under put_old is put_old */
+			memmove(p + ql, p, pl + 1);
+			memcpy(p, q, ql);
+		}
+		m->path_root = new_root;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed();
+}
+
+vfs_dentry_t *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	d = follow_mounts_in(ns, d);
+	spin_unlock_irq(&vfs_lock, f);
+	return d;
+}
+
+/* A mount table holding only root. Claiming root as a mount with no mountpoint
+ * adds no path, but makes flags reach everything below it through
+ * dentry_mnt_flags, and leaving the creator's mounts out hides all of them. */
+mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
+{
+	mnt_namespace_t *ns = kmalloc(sizeof(*ns));
+	vfs_mount_t *m = kmalloc(sizeof(*m));
+	if (!ns || !m) { kfree(ns); kfree(m); return NULL; }
+	memset(m, 0, sizeof(*m));
+	memcpy(m->fstype_name, "rootfs", 7);
+	m->fstype   = m->fstype_name;
+	m->flags    = flags;
+	mount_hold_tree(m, root);
+	m->mnt_path[0] = '/';
+	ns->refcount = 1;
+	ns->inum     = ns_inum_alloc();
+	ns->mounts   = m;
+	ns->event    = 0;
+	ns->root     = vfs_root_get(root) ? root : NULL;
+	ns->owner    = NULL;
+	ns->root_view = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_ns_link(ns);
+	spin_unlock_irq(&vfs_lock, f);
+	return ns;
+}
+
+/* The mount of the caller's namespace whose filesystem root is d, if it hangs
+ * on a mountpoint (caller holds vfs_lock) */
+static vfs_mount_t *mount_rooted_at(vfs_dentry_t *d)
+{
+	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next)
+		if (m->root == d && m->mountpoint && m->mountpoint != d) return m;
+	return NULL;
+}
+
+/* Reconstruct a dentry's absolute path by walking parents (caller holds
+ * vfs_lock), across mounts: a filesystem's root goes on at the mountpoint it
+ * covers, as Linux's d_path does. It stopped there: a mount on /tmp/a (inside
+ * the tmpfs on /tmp) read as "/a", and /proc/mounts left it out. Root (no
+ * parent, or self-parent) yields "/". */
+static void dentry_abspath(vfs_dentry_t *d, char *out, size_t sz)
+{
+	vfs_dentry_t *chain[64];
+	int n = 0;
+	process_t *cur = task_current();
+	vfs_dentry_t *c = d;
+	for (int steps = 0; c && n < 64 && steps < 256; steps++) {
+		if (cur && c == fs_root_of((struct process *)cur)) break;   /* nothing above it is visible */
+		vfs_mount_t *m = mount_rooted_at(c);
+		if (m) { c = m->mountpoint; continue; }    /* up into the filesystem it is mounted on */
+		if (!c->parent || c->parent == c) break;   /* reached root */
+		chain[n++] = c;
+		c = c->parent;
+	}
+	if (n == 0) { if (sz > 1) { out[0] = '/'; out[1] = '\0'; } else if (sz) out[0] = '\0'; return; }
+	size_t p = 0;
+	for (int i = n - 1; i >= 0 && p + 1 < sz; i--) {
+		out[p++] = '/';
+		for (const char *nm = chain[i]->name; *nm && p + 1 < sz; nm++) out[p++] = *nm;
+	}
+	out[p < sz ? p : sz - 1] = '\0';
+}
+
+/* /proc/mounts: one line per mount in the caller's namespace —
+ * "source mountpoint fstype rw 0 0". Source isn't tracked, so the fstype name
+ * stands in (as it does for virtual filesystems on Linux). */
+/* The root this task walks from: chroot and pivot_root move it off the boot root. */
+static vfs_dentry_t *my_root(void)
+{
+	process_t *c = task_current();
+	vfs_dentry_t *r = fs_root_of((struct process *)c);
+	return r ? r : root_dentry;
+}
+
+/* Can the caller reach m at all? pivot_root and chroot move a task's root but
+ * leave the old tree's mounts in the table, hanging from a root it cannot walk
+ * to: after Fjord's rootsw pivoted to the disk, /proc/mounts listed /proc three
+ * times and /dev, /sys twice. Up from the mountpoint, across the mounts it
+ * hangs on, it must meet the caller's root. Caller holds vfs_lock. */
+static int mount_reachable(vfs_mount_t *m)
+{
+	vfs_dentry_t *root = my_root();
+	if (m->root == root || m->mountpoint == root) return 1;
+	if (!m->mountpoint) return root == root_dentry;    /* hangs from the boot root */
+	vfs_dentry_t *c = m->mountpoint;
+	for (int steps = 0; c && steps < 512; steps++) {
+		if (c == root) return 1;
+		vfs_mount_t *up = mount_rooted_at(c);
+		if (up) {
+			if (up->root == root) return 1;
+			if (!up->mountpoint) return root == root_dentry;
+			c = up->mountpoint;
+			continue;
+		}
+		if (!c->parent || c->parent == c) return c == root || root == root_dentry;
+		c = c->parent;
+	}
+	return 0;
+}
+
+/* The position of a directory f just opened, which the walk ended on at d */
+static struct vfs_dirpos *dirpos_new(vfs_dentry_t *d, const walk_mnts_t *ms)
+{
+	if (!d) return NULL;
+	if (vfs_dentry_is_volatile(d)) d = NULL;
+	if (!d && !ms->start) return NULL;
+	struct vfs_dirpos *pos = kmalloc(sizeof(*pos) + sizeof(walk_mnt_t) * (size_t)ms->n);
+	if (!pos) return NULL;
+	if (!dentry_hold(d ? d : ms->start)) { kfree(pos); return NULL; }
+	pos->d = d;
+	pos->start = ms->start;
+	pos->nmnt = ms->n;
+	memcpy(pos->mnt, ms->mnt, sizeof(walk_mnt_t) * (size_t)ms->n);
+	return pos;
+}
+
+/* c is the root of a mount pos came in through, or of one in ns: its mountpoint
+ * stands for it (name and parent). Only a mount still there counts; a stale
+ * entry is compared, never followed. Caller holds vfs_lock. */
+static vfs_dentry_t *dirpos_mountpoint(struct vfs_dirpos *pos, int *n,
+                                       mnt_namespace_t *ns, vfs_dentry_t *c)
+{
+	while (*n && c == pos->mnt[*n - 1].root) {
+		vfs_dentry_t *mp = pos->mnt[--*n].mp;
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->mountpoint == mp && m->root == c) return mp;
+	}
+	if (c->pprev) return NULL;   /* in a child list: no mount's own root */
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->root == c && m->mountpoint) return m->mountpoint;
+	return NULL;
+}
+
+/* name in front of the path being built backwards at out + *at */
+static int path_prepend(char *out, int *at, const char *name)
+{
+	int len = (int)strlen(name);
+	if (*at - len - 1 < 0) return -ENAMETOOLONG;
+	*at -= len;
+	memcpy(out + *at, name, (size_t)len);
+	out[--*at] = '/';
+	return 0;
+}
+
+/* A directory not cached: its f->path, from the root it was opened under. That
+ * is the caller's root as a rule (1: go by f->path); after a chroot it is the
+ * start of the walk, above the new root. */
+static int dirpos_by_path(vfs_file_t *f, vfs_dentry_t *root, char *out, vfs_dentry_t **top)
+{
+	vfs_dentry_t *s = f->at->start;
+	if (s == root || f->path[0] != '/') return 1;
+	if (s->retired) return -ENOENT;
+	memcpy(out, f->path, strlen(f->path) + 1);
+	*top = s;
+	return 0;
+}
+
+/* Where the open directory f stands now (Linux: a dirfd lookup starts at the
+ * directory, not at its name), written to out (PATH_MAX) as a path for this
+ * task's walk: from its root when f lies below it; else (f was opened before a
+ * chroot) from the top of the tree above f, which *top then names. 1: f has no
+ * position (not a directory, or one the cache does not keep), go by f->path.
+ * -2: removed. -36: too long. */
+int vfs_file_dirpath(vfs_file_t *f, char *out, vfs_dentry_t **top)
+{
+	struct vfs_dirpos *pos = f->at;
+	if (!pos) return 1;
+	vfs_dentry_t *root = my_root();
+	if (!pos->d) return dirpos_by_path(f, root, out, top);
+	mnt_namespace_t *ns = current_mnt_ns();
+	walk_begin();   /* the parents read below stay until this syscall ends */
+	uint64_t fl = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *root_top = follow_mounts(root), *c = pos->d, *mp;
+	int n = pos->nmnt, at = PATH_MAX - 1, r = 0;
+	out[at] = '\0';
+	*top = NULL;
+	for (int guard = 0; !r; guard++) {
+		if (c->retired || guard > PATH_MAX / 2) r = -2;
+		else if (c == root || c == root_top) break;
+		else if ((mp = dirpos_mountpoint(pos, &n, ns, c))) c = mp;
+		else if (!c->parent || c->parent == c) { *top = c; break; }
+		else if (!(r = path_prepend(out, &at, c->name))) c = c->parent;
+	}
+	spin_unlock_irq(&vfs_lock, fl);
+	if (r) return r;
+	if (at == PATH_MAX - 1) out[--at] = '/';
+	memmove(out, out + at, (size_t)(PATH_MAX - at));
+	return 0;
+}
+
+/* ── /proc/mounts and mountinfo ── */
+
+static size_t vfs_proc_mtab(char *buf, size_t sz, int info);
+
+typedef struct { char *buf; size_t sz, pos; } mtab_out_t;
+
+static void mt_put(mtab_out_t *o, const char *s)
+{
+	for (; *s && o->pos + 1 < o->sz; s++) o->buf[o->pos++] = *s;
+}
+/* a name as Linux's mangle() writes it: space, tab, newline and backslash
+ * as three octal digits, so a field never splits */
+static void mt_put_esc(mtab_out_t *o, const char *s)
+{
+	for (; *s && o->pos + 4 < o->sz; s++) {
+		char c = *s;
+		if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+			o->buf[o->pos++] = '\\';
+			o->buf[o->pos++] = (char)('0' + ((c >> 6) & 7));
+			o->buf[o->pos++] = (char)('0' + ((c >> 3) & 7));
+			o->buf[o->pos++] = (char)('0' + (c & 7));
+		} else {
+			o->buf[o->pos++] = c;
+		}
+	}
+}
+static void mt_put_u(mtab_out_t *o, uint64_t v)
+{
+	char t[24];
+	int n = 0;
+	do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+	while (n && o->pos + 1 < o->sz) o->buf[o->pos++] = t[--n];
+}
+/* the per-mount options, as Linux's show_mnt_opts with show_type's atime
+ * default: ro|rw, then nosuid, nodev, noexec, the atime mode */
+static void mt_put_opts(mtab_out_t *o, unsigned long fl)
+{
+	mt_put(o, fl & MS_RDONLY ? "ro" : "rw");
+	if (fl & MS_NOSUID) mt_put(o, ",nosuid");
+	if (fl & MS_NODEV)  mt_put(o, ",nodev");
+	if (fl & MS_NOEXEC) mt_put(o, ",noexec");
+	if (fl & MS_NOSYMFOLLOW) mt_put(o, ",nosymfollow");
+	if (fl & MS_NOATIME) mt_put(o, ",noatime");
+	else if (!(fl & MS_STRICTATIME)) mt_put(o, ",relatime");
+	if (fl & MS_NODIRATIME) mt_put(o, ",nodiratime");
+}
+
+/* mountinfo's optional fields: the peer group, the master, the nearest group
+ * up the masters that this namespace has (when not the master itself), and
+ * unbindable */
+static void mt_put_prop(mtab_out_t *o, mnt_namespace_t *ns, const vfs_mount_t *m)
+{
+	if (m->prop_group) { mt_put(o, " shared:"); mt_put_u(o, m->prop_group); }
+	if (m->prop_master) {
+		mt_put(o, " master:"); mt_put_u(o, m->prop_master);
+		uint32_t dom = mnt_prop_dominating(ns, m);
+		if (dom && dom != m->prop_master) { mt_put(o, " propagate_from:"); mt_put_u(o, dom); }
+	}
+	if (m->unbindable) mt_put(o, " unbindable");
+}
+
+/* Where m appears to this task, in path (256); 0: not shown here. Caller
+ * holds vfs_lock. */
+static int mount_shown_at(vfs_mount_t *m, char *path)
+{
+	if (m->root == root_dentry && my_root() != root_dentry) return 0;   /* outside this root */
+	if (!mount_reachable(m)) return 0;
+	/* where it was mounted, as the task that mounted it named it, for the tasks
+	 * that share its root: its dentry is also below every bind of a tree that
+	 * holds it (mount --rbind / /stage, then a mount on /stage/proc/sys shows
+	 * there, as on Linux, not at /proc/sys) */
+	if (m->path_root && m->path_root == my_root() && m->mnt_path[0] == '/') {
+		memcpy(path, m->mnt_path, 256);
+		path[255] = '\0';
+		return 1;
+	}
+	if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
+	else if (!m->mountpoint) memcpy(path, m->mnt_path, 256);
+	else                dentry_abspath(m->mountpoint, path, 256);
+	return !(path[0] == '/' && path[1] == '/');   /* hangs from a root left behind */
+}
+
+/* the mount whose tree holds m's mountpoint (its own ID for the root) */
+static uint32_t mount_parent_id(mnt_namespace_t *ns, vfs_mount_t *m)
+{
+	for (vfs_dentry_t *d = m->mountpoint; d; d = d->parent == d ? NULL : d->parent)
+		for (vfs_mount_t *i = ns->mounts; i; i = i->next)
+			if (i != m && i->root == d) return i->mnt_id;
+	return m->mnt_id;
+}
+
+/* /proc/mounts: "source mountpoint type options 0 0", oldest first as Linux
+ * lists them (the table keeps the newest first) */
+size_t vfs_proc_mounts(char *buf, size_t sz)
+{
+	return vfs_proc_mtab(buf, sz, 0);
+}
+
+/* /proc/PID/mountinfo (Documentation/filesystems/proc.rst 3.5): "ID parent
+ * MAJ:MIN root mountpoint options - type source superoptions" */
+size_t vfs_proc_mountinfo(char *buf, size_t sz)
+{
+	return vfs_proc_mtab(buf, sz, 1);
+}
+
+static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
+{
+	mnt_namespace_t *mns = current_mnt_ns();
+	mtab_out_t o = { buf, sz, 0 };
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int n = 0;
+	for (vfs_mount_t *m = mns->mounts; m; m = m->next) n++;
+	/* oldest first: the n-th from the end each time (tables are short) */
+	for (int k = n - 1; k >= 0; k--) {
+		vfs_mount_t *m = mns->mounts;
+		for (int j = 0; j < k; j++) m = m->next;
+		char path[256];
+		if (!mount_shown_at(m, path)) continue;
+		const char *fs = m->fstype ? m->fstype : "none";
+		const char *src = m->source[0] ? m->source : fs;
+		if (info) {
+			mt_put_u(&o, m->mnt_id); mt_put(&o, " ");
+			mt_put_u(&o, mount_parent_id(mns, m)); mt_put(&o, " ");
+			mt_put_u(&o, sdev_major(m->sdev)); mt_put(&o, ":");
+			mt_put_u(&o, sdev_minor(m->sdev)); mt_put(&o, " / ");
+			mt_put_esc(&o, path); mt_put(&o, " ");
+			mt_put_opts(&o, m->flags);
+			mt_put_prop(&o, mns, m);
+			mt_put(&o, " - "); mt_put(&o, fs); mt_put(&o, " ");
+			mt_put_esc(&o, src);
+			mt_put(&o, m->flags & MS_RDONLY ? " ro\n" : " rw\n");
+		} else {
+			mt_put_esc(&o, src); mt_put(&o, " ");
+			mt_put_esc(&o, path); mt_put(&o, " ");
+			mt_put(&o, fs); mt_put(&o, " ");
+			mt_put_opts(&o, m->flags);
+			mt_put(&o, " 0 0\n");
+		}
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return o.pos;
+}
+
+static vfs_mount_t *mount_by_id_locked(mnt_namespace_t *ns, uint32_t id)
+{
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->mnt_id == id) return m;
+	return NULL;
+}
+
+int vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	memset(out, 0, sizeof *out);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_by_id_locked(ns, id);
+	if (m) {
+		out->mnt_id = m->mnt_id;
+		out->parent_id = mount_parent_id(ns, m);
+		out->sdev = m->sdev;
+		out->flags = m->flags;
+		out->shown = mount_shown_at(m, out->point);
+		if (!out->shown) out->point[0] = '\0';
+		strncpy(out->fstype, m->fstype ? m->fstype : "none", sizeof out->fstype - 1);
+		strncpy(out->source, m->source[0] ? m->source : out->fstype, sizeof out->source - 1);
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return m ? 0 : -ENOENT;
+}
+
+/* Is m below the mount with ID top? Its parents are followed up to the root,
+ * at most once per mount of the table (a loop cannot hold the walk). */
+static int mount_below_locked(mnt_namespace_t *ns, vfs_mount_t *m, uint32_t top, int count)
+{
+	for (int hops = 0; m && hops < count; hops++) {
+		uint32_t up = mount_parent_id(ns, m);
+		if (up == m->mnt_id) return 0;   /* the root */
+		if (up == top) return 1;
+		m = mount_by_id_locked(ns, up);
+	}
+	return 0;
+}
+
+long vfs_mount_list(uint32_t top, uint32_t *ids, size_t cap)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (top && !mount_by_id_locked(ns, top)) { spin_unlock_irq(&vfs_lock, f); return -ENOENT; }
+	int count = 0;
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) count++;
+	long n = 0;
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+		char path[256];
+		if (top ? m->mnt_id == top || !mount_below_locked(ns, m, top, count) : !mount_shown_at(m, path))
+			continue;
+		if ((size_t)n < cap) ids[n] = m->mnt_id;
+		n++;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
+/* The mount covering path by its text: the one whose mountpoint is the
+ * longest prefix. Only for a path no walk reaches. */
+static const char *path_fstype_by_prefix(const char *path)
+{
+	if (!path || path[0] != '/') return "ramfs";
+	mnt_namespace_t *mns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	const char *best = "ramfs";
+	size_t bestlen = 0;
+	for (vfs_mount_t *m = mns->mounts; m; m = m->next) {
+		if (m->root == root_dentry && my_root() != root_dentry) continue;   /* outside this root */
+		char mp[256];
+		if (!m->mountpoint || m->root == my_root() || m->mountpoint == my_root()) { mp[0] = '/'; mp[1] = '\0'; }
+		else                  dentry_abspath(m->mountpoint, mp, sizeof(mp));
+		size_t l = strlen(mp);
+		if (l == 0) continue;
+		if (strncmp(path, mp, l) != 0) continue;
+		/* mp must end at a path boundary (or be the root "/") */
+		if (l > 1 && path[l] != '/' && path[l] != '\0') continue;
+		if (l >= bestlen) { bestlen = l; best = m->fstype ? m->fstype : "ramfs"; }
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return best;
+}
+
+/* The fstype of the mount d's tree belongs to: the mount whose root is d or
+ * the nearest ancestor of d, in the caller's namespace. Caller holds vfs_lock. */
+static const char *dentry_fstype_locked(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	for (; d; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) return m->fstype ? m->fstype : "ramfs";
+	return NULL;
+}
+
+/* fstype of the mount an absolute path's walk ends in (statfs(2)), as Linux
+ * takes it from path->mnt. Matching mountpoints against the path's text broke
+ * where those texts no longer match the walk: in systemd's sandbox (a bind of
+ * "/" and pivot_root) every /sys path read as the root's ext4, and udev, which
+ * checks that a device is on sysfs, refused every input device, so Xorg got no
+ * keyboard or mouse. */
+const char *vfs_path_fstype(const char *path)
+{
+	if (!path || path[0] != '/') return "ramfs";
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	const char *fs = NULL;
+	if (d) {
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		fs = dentry_fstype_locked(d);
+		spin_unlock_irq(&vfs_lock, f);
+	}
+	return fs ? fs : path_fstype_by_prefix(path);
+}
+
+/* fstype of the mount a file was opened through (fstatfs(2), Linux's
+ * file->f_path.mnt); NULL when it was opened through none */
+const char *vfs_file_fstype(vfs_file_t *f)
+{
+	if (!f || !f->mnt) return NULL;
+	uint64_t fl = spin_lock_irq(&vfs_lock);
+	const char *fs = f->mnt->fstype ? f->mnt->fstype : "ramfs";
+	spin_unlock_irq(&vfs_lock, fl);
+	return fs;
+}
+
+/* The mount whose root path's walk ended on (top): of those, the one mounted
+ * at path, else the newest (the one the walk entered last). Several show one
+ * root: stacked mounts on one place (systemd's credentials tmpfs over
+ * /dev/shm), a bind of "/" at a staging directory beside "/" itself. NULL: path
+ * is no mount's root. Caller holds vfs_lock. */
+static vfs_mount_t *mount_rooted_on(const char *path, vfs_dentry_t *top)
+{
+	vfs_mount_t *newest = NULL;
+	if (!top) return NULL;
+	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next) {
+		if (m->root != top) continue;
+		if (!newest) newest = m;
+		if (strcmp(m->mnt_path[0] ? m->mnt_path : "/", path) == 0) return m;
+	}
+	return newest;
+}
+
+/* MS_* of the mount an absolute path reaches. */
+unsigned long vfs_path_mnt_flags(const char *path)
+{
+	if (!path || path[0] != '/') return 0;
+	unsigned long fl = 0;
+	vfs_dentry_t *d = resolve_walk(path, &fl);
+	if (vfs_dentry_is_volatile(d)) vfs_inode_free(d->inode);
+	return fl;
+}
+
+/* MS_* of the mount the directory holding path's last name is on: where an
+ * unlink, rmdir or a change to a symlink itself lands (not what it names, and
+ * not a filesystem mounted on it). */
+unsigned long vfs_parent_mnt_flags(const char *path)
+{
+	const char *name;
+	char *dir = vfs_parent_alloc(path, &name);
+	if (!dir) return 0;
+	unsigned long fl = vfs_path_mnt_flags(dir);
+	kfree(dir);
+	return fl;
+}
+
+int vfs_remount(const char *path, unsigned long flags)
+{
+	if (!path || path[0] != '/') return -EINVAL;
+	vfs_dentry_t *top = vfs_dentry_resolve(path);   /* follows the mount */
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	/* Linux do_remount: the path must be a mount's root, not a directory
+	 * inside one (LTP mount02 remounted a plain folder) */
+	vfs_mount_t *m = mount_rooted_on(path, top);
+	/* Linux sb_prepare_remount_readonly: not while a file of that filesystem is
+	 * open for writing, through this entry or another showing it (LTP mount02).
+	 * MS_BIND changes this entry alone (Linux mnt_make_readonly): only files
+	 * opened through it count. systemd makes /proc/sys read-only that way while
+	 * other /proc files are open for writing. */
+	if (m && (flags & MS_RDONLY) && !(m->flags & MS_RDONLY)) {
+		uint32_t w = 0;
+		for (vfs_mount_t *o = current_mnt_ns()->mounts; o; o = o->next)
+			if (o == m || (!(flags & MS_BIND) && m->sdev && o->sdev == m->sdev))
+				w += __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE);
+		if (w) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; }
+	}
+	/* as Linux do_remount: what the mount keeps of the flags, the atime ones
+	 * left as they were when none is given */
+	if (m) m->flags = (flags & MS_ATIME_MASK ? mnt_flags_of(flags) : (flags & MS_KEPT & ~MS_ATIME_MASK) | (m->flags & MS_ATIME_MASK))
+	                | (m->ro_lock ? MS_RDONLY : 0);
+	spin_unlock_irq(&vfs_lock, f);
+	return m ? 0 : -22;
+}
+
+/* Per-filesystem statfs: filesystems that track real block/inode usage
+ * (tmpfs, ext2/4) supply iops->statfs; returns <0 if the fs has no op, so the
+ * caller falls back to nominal counts. */
+int vfs_statfs_inode(vfs_inode_t *in, vfs_statfs_t *out)
+{
+	if (!in || !in->iops || !in->iops->statfs) return -ENOSYS;
+	return in->iops->statfs(in, out);
+}
+
+int vfs_statfs_path(const char *path, vfs_statfs_t *out)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || !d->inode) return -ENOENT;
+	return vfs_statfs_inode(d->inode, out);
+}
+
+/* statfs of the filesystem a mount of this namespace numbers sdev (the st_dev
+ * minor). -EINVAL: no mount has it. A filesystem with no statfs op leaves out
+ * zeroed and the call still succeeds. */
+int vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *hit = NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->sdev == sdev) { hit = m; m->files++; break; }   /* held: umount is EBUSY meanwhile */
+	spin_unlock_irq(&vfs_lock, f);
+	if (!hit) return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (hit->root && hit->root->inode) vfs_statfs_inode(hit->root->inode, out);
+	mount_unhold(hit);
+	return 0;
+}
+
+/* The type of the disk-backed filesystem mounted from block device sdev
+ * (SDEV_MKDEV), copied to out: 0, or -ENODEV when none is (Linux
+ * user_get_super finds no superblock). */
+int vfs_sdev_fstype(uint32_t sdev, char *out, size_t n)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	int r = -ENODEV;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->bdev && m->sdev == sdev) {
+			strncpy(out, m->fstype ? m->fstype : "", n - 1);
+			out[n - 1] = 0;
+			r = 0;
+			break;
+		}
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
+/* The change count is per mount namespace, as Linux's ns->event: a mount in
+ * one namespace is no event for the others. With one count for all, every
+ * service systemd started in its own namespace woke PID 1's mountinfo watch,
+ * which re-read the table without end and never finished starting units. */
+void vfs_mounts_changed_in(mnt_namespace_t *ns)
+{
+	if (ns) __atomic_add_fetch(&ns->event, 1, __ATOMIC_RELAXED);
+	poll_notify();
+}
+void vfs_mounts_changed(void) { vfs_mounts_changed_in(current_mnt_ns()); }
+uint32_t vfs_mounts_event(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->event : 0; }
+unsigned long vfs_mounts_ns_id(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->inum : 0; }
+
+/* Add d (1 or -1) to the pins that other tables' copies of this table's
+ * mounts hold (the same root on the same mountpoint, as unshare and clone
+ * copy them), for a moment under vfs_lock. A mount only another table has,
+ * such as a sealed session's view (asess) built on a directory here, counts:
+ * the host may not pull the tree from under it. */
+static void others_hold(mnt_namespace_t *mine, int d)
+{
+	for (mnt_namespace_t *ns = &init_mnt_ns; ns; ns = ns->ns_next) {
+		if (ns == mine) continue;
+		for (vfs_mount_t *o = ns->mounts; o; o = o->next) {
+			int copy = 0;
+			for (vfs_mount_t *m = mine->mounts; m && !copy; m = m->next)
+				copy = m->root == o->root && m->mountpoint == o->mountpoint;
+			if (!copy) continue;
+			if (o->mountpoint) o->mountpoint->pins += (uint32_t)d;
+			if (o->pin_root && o->root) o->root->pins += (uint32_t)d;
+		}
+	}
+}
+
+/* detach (umount -l, MNT_DETACH): the entry leaves the table though files are
+ * open through it or the filesystem is in use; they keep what they hold and the
+ * last close frees the entry (the filesystems already outlive kill_sb while an
+ * inode is open). A tree still pinned (a cwd, a mount below) stays EBUSY even so:
+ * Linux would detach it whole. */
+static int umount_one(const char *path, int detach, int expire)
+{
+	if (!path || path[0] != '/') return -EINVAL;
+
+	/* resolve follows the mount, so this is the mounted root dentry */
+	vfs_dentry_t *root = vfs_dentry_resolve(path);
+	if (!root) return -ENOENT;
+	mnt_namespace_t *mns = current_mnt_ns();
+	/* A chroot sits in this tree: busy, unless the entry to go is one of two
+	 * showing it (a bind of the root, as systemd's mount_switch_root leaves
+	 * after pivot_root(".", ".") and then detaches): the tree stays mounted
+	 * through the other, the roots in it stay reachable. */
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int shown = 0;
+	for (vfs_mount_t *o = mns->mounts; o && shown < 2; o = o->next)
+		if (o->root == root) shown++;
+	spin_unlock_irq(&vfs_lock, f);
+	if (shown < 2 && proc_root_under(root)) return -EBUSY;
+
+	f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *prev = NULL;
+	vfs_mount_t *mnt  = mns->mounts;
+	while (mnt) {
+		if (mnt->root == root) break;
+		prev = mnt;
+		mnt  = mnt->next;
+	}
+	if (!mnt) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }
+	/* a bind holds its own root pinned, and a directory bound onto itself is
+	 * its own mount point too: neither hold is a user of the tree */
+	int self = mnt->mountpoint == root;
+	if (mnt->pin_root) root->pins--;
+	if (self) root->pins--;
+	/* the mounts and cwds in a tree another entry shows stay with that entry,
+	 * and another namespace's copies are that namespace's own mounts (Linux
+	 * counts each vfsmount): its copies of this table's binds and mounts do
+	 * not hold this table's entry. systemd-machine-id-commit unmounts the
+	 * /etc/machine-id bind in a namespace of its own and got EBUSY. */
+	others_hold(mns, -1);
+	int busy = shown < 2 && dentry_tree_pinned(root);
+	others_hold(mns, 1);
+	if (mnt->pin_root) root->pins++;
+	if (self) root->pins++;
+	/* open files and mapped pages; the boot root's state outlives its entry.
+	 * Not for a bind (pin_root): what busy() counts is the whole filesystem's,
+	 * open through any entry; a bind is busy only through its own (files and
+	 * pins above), as Linux counts the vfsmount. A bind of the root disk could
+	 * never be unmounted (LTP mount06, fanotify21 left theirs behind). */
+	if (!busy && !detach && mnt->busy && !mnt->pin_root && root != root_dentry) busy = mnt->busy(mnt->priv);
+	/* a file opened through this entry (Linux: the vfsmount is held), whichever
+	 * other entries show the same filesystem */
+	if (!busy && !detach && mnt->files && root != root_dentry) busy = 1;
+	if (busy) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; } /* EBUSY */
+	/* Linux do_umount MNT_EXPIRE: the first call on an unused mount only marks
+	 * it (xchg of mnt_expiry_mark) and says EAGAIN; the next one goes through */
+	if (expire && !mnt->expire_mark) {
+		mnt->expire_mark = 1;
+		spin_unlock_irq(&vfs_lock, f);
+		return -EAGAIN;
+	}
+
+	vfs_mount_t *parent = mnt->mountpoint ? mnt_prop_holder(mns, mnt->mountpoint, mnt->under_id, mnt) : NULL;
+	if (prev) prev->next = mnt->next;
+	else      mns->mounts = mnt->next;
+	void (*kill_sb)(void *) = mnt->kill_sb;
+	void *priv = mnt->priv;
+	if (mnt->mountpoint) mnt->mountpoint->pins--;
+	if (mnt->pin_root) root->pins--;       /* the bind's hold on its tree */
+	/* after pivot_root the boot root leaves the table but stays the walk's default */
+	if (root == root_dentry) kill_sb = NULL;
+	/* its copies in the parent's peers and slaves go too */
+	vfs_mount_t *gone[16];
+	int ngone = mnt_prop_umount(mns, mnt, parent, detach, gone, 16);
+	mnt_prop_leave(mnt);
+	for (int i = 0; i < ngone; i++) mnt_prop_leave(gone[i]);
+	spin_unlock_irq(&vfs_lock, f);
+
+	if (kill_sb) kill_sb(priv);
+	mount_free(mnt);
+	for (int i = 0; i < ngone; i++) {
+		if (gone[i]->get_sb && gone[i]->kill_sb) gone[i]->kill_sb(gone[i]->priv);   /* the copy's count */
+		mount_free(gone[i]);
+	}
+	if (ngone) poll_notify();
+	return 0;
+}
+
+vfs_mount_t *vfs_mount_copy_locked(const vfs_mount_t *m)
+{
+	vfs_mount_t *nm = kmalloc(sizeof(*nm));
+	if (!nm) return NULL;
+	*nm = *m;
+	nm->fstype = nm->fstype_name;
+	if (nm->get_sb) nm->get_sb(nm->priv);
+	if (nm->bdev) block_get(nm->bdev);
+	if (nm->mountpoint) nm->mountpoint->pins++;
+	if (nm->pin_root) nm->root->pins++;
+	nm->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	nm->files = nm->writers = 0;
+	nm->gone = nm->detached = nm->expire_mark = 0;
+	nm->next = NULL;
+	return nm;
+}
+
+/* The mount of the caller's namespace path is the root of (mount_rooted_on),
+ * its propagation set as mount(2) asks */
+int vfs_mount_set_propagation(const char *path, unsigned long type, int rec)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);
+	if (!top || !top->inode || vfs_dentry_is_volatile(top)) return -ENOENT;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_rooted_on(path, top);
+	if (m) mnt_prop_change_tree(ns, m, type, rec);
+	spin_unlock_irq(&vfs_lock, f);
+	if (!m) return -EINVAL;   /* not a mount's root (Linux do_change_type) */
+	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+int vfs_mount_unbindable_at(const char *path)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || vfs_dentry_is_volatile(d)) return 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mnt_prop_holder(current_mnt_ns(), d, 0, NULL);
+	int r = m && m->unbindable;
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
+int vfs_umount(const char *path, int detach) { return umount_one(path, detach, 0); }
+int vfs_umount_expire(const char *path)      { return umount_one(path, 0, 1); }
+
+/* Linux do_add_mount: "Refuse the same filesystem on the same mount point"
+ * (EBUSY). A device is one superblock here, so a mount of bdev at path whose
+ * root is what path resolves to is that case. */
+int vfs_mounted_here(const char *path, void *bdev)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);   /* follows the mount */
+	if (!top || !bdev) return 0;
+	mnt_namespace_t *mns = current_mnt_ns();
+	int hit = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = mns->mounts; m; m = m->next)
+		if (m->root == top && m->bdev == bdev) { hit = 1; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return hit;
+}
+
+/* ── fd_table ────────────────────────────────────────────── */
+
+/* The open/cloexec bitmaps are sized cap/64 words and growth doubles cap, so
+ * the seed must be a multiple of 64 or the bitmaps come up short. */
+_Static_assert(FD_INIT_CAP % 64 == 0, "CONFIG_FD_INIT_CAP must be a multiple of 64");
+
+#define BM_SET(bm, fd)  ((bm)[(fd)/64] |=  (1ULL << ((fd)%64)))
+#define BM_CLR(bm, fd)  ((bm)[(fd)/64] &= ~(1ULL << ((fd)%64)))
+#define BM_TST(bm, fd)  (!!((bm)[(fd)/64] & (1ULL << ((fd)%64))))
+
+static int fd_table_grow(fd_table_t *t)
+{
+	int new_cap = t->cap * 2;
+	int words   = new_cap / 64;
+	vfs_file_t **nf = kmalloc((size_t)new_cap * sizeof(vfs_file_t *));
+	uint64_t   *no  = kmalloc((size_t)words   * sizeof(uint64_t));
+	uint64_t   *nc  = kmalloc((size_t)words   * sizeof(uint64_t));
+	if (!nf || !no || !nc) { kfree(nf); kfree(no); kfree(nc); return -1; }
+	memcpy(nf, t->files,   (size_t)t->cap  * sizeof(vfs_file_t *));
+	memset(nf + t->cap, 0, (size_t)t->cap  * sizeof(vfs_file_t *));
+	memcpy(no, t->open_bm, (size_t)(t->cap/64) * sizeof(uint64_t));
+	memset(no + t->cap/64, 0, (size_t)(t->cap/64) * sizeof(uint64_t));
+	memcpy(nc, t->cloexec, (size_t)(t->cap/64) * sizeof(uint64_t));
+	memset(nc + t->cap/64, 0, (size_t)(t->cap/64) * sizeof(uint64_t));
+	kfree(t->files); kfree(t->open_bm); kfree(t->cloexec);
+	t->files = nf; t->open_bm = no; t->cloexec = nc; t->cap = new_cap;
+	return 0;
+}
+
+fd_table_t *fd_table_create(void)
+{
+	fd_table_t *t = kmalloc(sizeof(*t));
+	if (!t) return NULL;
+	t->cap     = FD_INIT_CAP;
+	t->files   = kmalloc((size_t)FD_INIT_CAP * sizeof(vfs_file_t *));
+	t->open_bm = kmalloc((size_t)(FD_INIT_CAP/64) * sizeof(uint64_t));
+	t->cloexec = kmalloc((size_t)(FD_INIT_CAP/64) * sizeof(uint64_t));
+	if (!t->files || !t->open_bm || !t->cloexec) {
+		kfree(t->files); kfree(t->open_bm); kfree(t->cloexec); kfree(t);
+		return NULL;
+	}
+	memset(t->files,   0, (size_t)FD_INIT_CAP * sizeof(vfs_file_t *));
+	memset(t->open_bm, 0, (size_t)(FD_INIT_CAP/64) * sizeof(uint64_t));
+	memset(t->cloexec, 0, (size_t)(FD_INIT_CAP/64) * sizeof(uint64_t));
+	t->refcount = 1;
+	t->rlim_nofile = FD_MAX;
+	t->lock     = (spinlock_t)SPINLOCK_INIT;
+	return t;
+}
+
+fd_table_t *fd_table_get(fd_table_t *t)
+{
+	/* Atomic: threads share one fd table; concurrent thread create/exit on
+	 * different CPUs must not race this refcount. */
+	if (t) atomic_fetch_add32((volatile uint32_t*)&t->refcount, 1);
+	return t;
+}
+
+void fd_table_put(fd_table_t *t)
+{
+	if (!t) return;
+	if ((int32_t)atomic_sub_fetch32((volatile uint32_t*)&t->refcount, 1) <= 0) fd_table_destroy(t);
+}
+
+void fd_table_destroy(fd_table_t *t)
+{
+	if (!t) return;
+	/* refcount hit 0: no other thread shares this table, so no lock needed. */
+	for (int i = 0; i < t->cap; i++)
+		if (t->files[i]) fput(t->files[i]);
+	kfree(t->files); kfree(t->open_bm); kfree(t->cloexec); kfree(t);
+}
+
+/* Linux unshare_files: a table another task shares (CLONE_FILES) becomes this
+ * one's own copy, and closes or opens here stop reaching the others. exec,
+ * close_range(CLOSE_RANGE_UNSHARE) and unshare(CLONE_FILES) take it. */
+/* An open fd at or past fs.nr_open (the limit was lowered after it was
+ * opened): a copy of the table may not hold it, EMFILE, as Linux dup_fd for
+ * fork and unshare(CLONE_FILES) (LTP unshare03; REaOS copied it). */
+int fd_table_over_nr_open(fd_table_t *t)
+{
+	if (!t) return 0;
+	int over = 0;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	for (int i = t->cap - 1; i >= fs_nr_open && i >= 0; i--)
+		if (BM_TST(t->open_bm, i)) { over = 1; break; }
+	spin_unlock_irq(&t->lock, fl);
+	return over;
+}
+
+int fd_table_unshare(fd_table_t **tp)
+{
+	fd_table_t *t = *tp;
+	if (!t || __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) <= 1) return 0;
+	if (fd_table_over_nr_open(t)) return -EMFILE;
+	fd_table_t *own = fd_table_copy(t);
+	if (!own) return -ENOMEM;
+	*tp = own;
+	fd_table_put(t);
+	return 0;
+}
+
+fd_table_t *fd_table_copy(fd_table_t *old)
+{
+	if (!old) return NULL;
+	fd_table_t *n = kmalloc(sizeof(*n));
+	if (!n) return NULL;
+	n->cap     = old->cap;
+	n->files   = kmalloc((size_t)old->cap * sizeof(vfs_file_t *));
+	n->open_bm = kmalloc((size_t)(old->cap/64) * sizeof(uint64_t));
+	n->cloexec = kmalloc((size_t)(old->cap/64) * sizeof(uint64_t));
+	if (!n->files || !n->open_bm || !n->cloexec) {
+		kfree(n->files); kfree(n->open_bm); kfree(n->cloexec); kfree(n);
+		return NULL;
+	}
+	n->refcount = 1;
+	n->rlim_nofile = old->rlim_nofile;
+	n->lock     = (spinlock_t)SPINLOCK_INIT;
+	/* Snapshot the parent's table under its lock. n was sized to old->cap at
+	 * entry, so bound the copy by n->cap in case a CLONE_FILES sibling grows
+	 * old concurrently (the grow preserves the first n->cap entries). */
+	uint64_t fl = spin_lock_irq(&old->lock);
+	memset(n->files, 0, (size_t)n->cap * sizeof(vfs_file_t *));
+	memcpy(n->open_bm, old->open_bm, (size_t)(n->cap/64) * sizeof(uint64_t));
+	memcpy(n->cloexec, old->cloexec, (size_t)(n->cap/64) * sizeof(uint64_t));
+	for (int i = 0; i < n->cap; i++) {
+		if (old->files[i]) {
+			n->files[i] = old->files[i];
+			atomic_fetch_add32((volatile uint32_t *)&n->files[i]->refcount, 1);
+		}
+	}
+	spin_unlock_irq(&old->lock, fl);
+	return n;
+}
+
+/* Drop every fd of t that is not in keep[0..n). */
+void fd_table_keep_only(fd_table_t *t, const int *keep, int n)
+{
+	for (int fd = 0; fd < t->cap; fd++) {
+		if (!t->files[fd]) continue;
+		int kept = 0;
+		for (int i = 0; i < n && !kept; i++) kept = keep[i] == fd;
+		if (kept) continue;
+		vfs_file_t *f = t->files[fd];
+		t->files[fd] = NULL;
+		BM_CLR(t->open_bm, fd);
+		BM_CLR(t->cloexec, fd);
+		vfs_file_put(f);
+	}
+}
+
+int fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start)
+{
+	if (start < 0) return -EINVAL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	for (;;) {
+		for (int i = start; i < t->cap; i++) {
+			if (i >= t->rlim_nofile) { spin_unlock_irq(&t->lock, fl); return -EMFILE; } /* EMFILE */
+			if (!BM_TST(t->open_bm, i)) {
+				t->files[i] = f;
+				BM_SET(t->open_bm, i);
+				atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+				spin_unlock_irq(&t->lock, fl);
+				return i;
+			}
+		}
+		if (t->cap >= t->rlim_nofile) { spin_unlock_irq(&t->lock, fl); return -EMFILE; }
+		if (fd_table_grow(t) != 0) { spin_unlock_irq(&t->lock, fl); return -ENOMEM; }
+	}
+}
+
+int fd_alloc(fd_table_t *t, vfs_file_t *f)
+{
+	return fd_alloc_from(t, f, 0);
+}
+
+int fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd)
+{
+	if (fd < 0) return -EBADF;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	if (fd >= t->rlim_nofile) { spin_unlock_irq(&t->lock, fl); return -EMFILE; } /* EMFILE */
+	while (fd >= t->cap)
+		if (fd_table_grow(t) != 0) { spin_unlock_irq(&t->lock, fl); return -ENOMEM; }
+	t->files[fd] = f;
+	BM_SET(t->open_bm, fd);
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&t->lock, fl);
+	return fd;
+}
+
+void fd_free(fd_table_t *t, int fd)
+{
+	if (!t || fd < 0 || fd >= t->cap) return;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	t->files[fd] = NULL;
+	BM_CLR(t->open_bm, fd);
+	BM_CLR(t->cloexec, fd);
+	spin_unlock_irq(&t->lock, fl);
+}
+
+/* A table nobody else holds (refcount 1: no thread, no CLONE_FILES sharer) is
+ * changed only by its owner, and the owner is the caller: every write goes
+ * through the caller's own p->fds, nothing writes a table from an interrupt,
+ * and another process only reads one (/proc/PID/fd, pidfd_getfd) under its
+ * lock. So the lookup needs neither the lock nor its IRQs-off stretch, as
+ * Linux's __fget_light. A sharer leaving lowers the count only after it is
+ * done with the table. ctxsw_rtt spent ~0.6 us a round trip in these locks. */
+static inline int fd_table_own(fd_table_t *t)
+{
+	return __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) == 1 &&
+	       task_current() && task_current()->fds == t;
+}
+
+vfs_file_t *fd_get_raw(fd_table_t *t, int fd)
+{
+	if (!t || fd < 0 || fd >= t->cap) return NULL;
+	if (fd_table_own(t)) return BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
+	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+
+vfs_file_t *fd_get(fd_table_t *t, int fd)
+{
+	vfs_file_t *f = fd_get_raw(t, fd);
+	return f && (f->flags & O_PATH) ? NULL : f;
+}
+
+int vfs_deny_write(vfs_file_t *f)
+{
+	vfs_inode_t *in = f->inode;
+	if (!in || !S_ISREG(in->mode)) return 0;
+	if (f->deny_write) return 1;
+	/* counted first, then the opens looked at; an opener counts itself first,
+	 * then looks at exec_files: one of the two sees the other */
+	uint32_t n = atomic_fetch_add32((volatile uint32_t *)&in->exec_files, 1) + 1;
+	if (__atomic_load_n(&in->open_refs, __ATOMIC_SEQ_CST) != n) {
+		atomic_sub_fetch32((volatile uint32_t *)&in->exec_files, 1);
+		return 0;
+	}
+	f->deny_write = 1;
+	return 1;
+}
+
+/* An open for writing of a running image's file (or swap's), counted in
+ * open_refs before it looks: vfs_deny_write's other half */
+static int open_write_refused(vfs_inode_t *in, int flags, int opath)
+{
+	return !opath && ((flags & 3) || (flags & O_TRUNC)) && vfs_inode_write_busy(in);
+}
+
+static void deny_write_end(vfs_file_t *f)
+{
+	if (f->deny_write) atomic_sub_fetch32((volatile uint32_t *)&f->inode->exec_files, 1);
+	f->deny_write = 0;
+}
+
+/* Drop a file reference; the last one tears the file down. Canonical teardown
+ * shared by vfs_close, fd_table_destroy and the fget() readers. */
+static void lease_release(vfs_file_t *f);   /* file leases, below */
+
+/* vfs_open: a lease on the file is broken before it opens (may wait) */
+static int open_lease_break(vfs_inode_t *in, int flags, int opath)
+{
+	if (opath || !S_ISREG(in->mode) || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	vfs_walk_done(task_current());   /* a lease break may wait lease-break-time */
+	return vfs_lease_break(in, (flags & 3) || (flags & O_TRUNC), flags & O_NONBLOCK);
+}
+
+/* vfs_open: an open for writing, counted so a read lease is refused meanwhile */
+static void open_count_writer(vfs_inode_t *in, vfs_file_t *f)
+{
+	atomic_fetch_add32((volatile uint32_t *)&in->write_refs, 1);
+	f->write_counted = 1;
+}
+
+/* vfs_open's failure after the inode was held: let go of what it took */
+static void open_fail(vfs_inode_t *in, vfs_file_t *f)
+{
+	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&in->write_refs, 1);
+	vfs_inode_drop_open(in);
+	file_free(f);
+}
+
+/* A put of a file already freed, or of one whose count is already 0: a
+ * reference dropped twice somewhere. Said with who put it and who freed it
+ * before, and nothing freed again (LTP sendmsg02's close storm freed a socket
+ * file twice, "kfree bad ptr ... by fput"). */
+__attribute__((noinline)) static void fput_bad(vfs_file_t *f, int freed)
+{
+	static uint32_t told;
+	if (told++ >= 8) return;
+	void *by[3] = { 0, 0, 0 };
+	int known = freed && kmem_last_free(f, by);
+	kprintf(KERN_ERR "vfs: fput of a %s file %p from %p %p %p",
+	        freed ? "freed" : "zero-count", (void *)f,
+	        ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
+	if (known) kprintf(KERN_CONT "; freed before by %p %p %p", by[0], by[1], by[2]);
+	kprintf(KERN_CONT "\n");
+}
+
+void fput(vfs_file_t *f)
+{
+	if (!f) return;
+	if (!kmem_is_block(f)) { fput_bad(f, 1); return; }
+	if (__atomic_load_n(&f->refcount, __ATOMIC_ACQUIRE) == 0) { fput_bad(f, 0); return; }
+	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
+	if (__atomic_load_n(&f->epoll_refs, __ATOMIC_ACQUIRE)) epoll_file_release(f);
+	lease_release(f);
+	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&f->inode->write_refs, 1);
+	vfs_flock_release(f);
+	vfs_posix_drop_ofd(f);
+	vfs_dnotify_flush(f, NULL);
+	if (!(f->flags & O_PATH)) {         /* an O_PATH file was never opened */
+		notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
+		if (f->inode && f->inode->fops && f->inode->fops->close)
+			f->inode->fops->close(f);
+	}
+	else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
+	deny_write_end(f);
+	if (vfs_inode_drop_open(f->inode))
+		vfs_inode_free(f->inode);
+	file_free(f);
+}
+
+/* A new open file description of of's file, the caller's own: its position
+ * is not of's, so an in-kernel user (a loop device) moves through the file
+ * without moving the descriptor it was given. flags as open's (access mode,
+ * O_DIRECT...); the file's filesystem counts it as an open. NULL when of has no
+ * inode or the filesystem refuses. Release with fput. */
+vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
+{
+	if (!of || !of->inode) return NULL;
+	if ((flags & 3) && vfs_inode_write_busy(of->inode)) return NULL;   /* a running image */
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!f) return NULL;
+	memset(f, 0, sizeof(*f));   /* pos, lpath, at, the counted flags: none of of's */
+	f->inode       = of->inode;
+	f->flags       = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+	f->mnt_flags   = of->mnt_flags;
+	f->sdev        = of->sdev;
+	f->opened_root = of->opened_root;
+	memcpy(f->path, of->path, sizeof(f->path));
+	f->bdev = of->bdev;
+	if (f->bdev) block_get(f->bdev);
+	f->mnt = of->mnt;
+	mount_rehold(f->mnt);
+	mount_writer_take(f);
+	f->refcount = 1;
+	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
+	vfs_fops_t *ops = f->inode->fops;
+	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
+		vfs_inode_drop_open(f->inode);
+		if (f->bdev) block_put(f->bdev);
+		mount_writer_drop(f);
+		mount_unhold(f->mnt);
+		kfree(f);
+		return NULL;
+	}
+	return f;
+}
+
+/* fd_get + take a reference, atomically under the table lock, so a sibling
+ * close() can't free the file while a blocking read/write holds it. */
+vfs_file_t *fget_raw(fd_table_t *t, int fd)
+{
+	if (!t) return NULL;
+	if (fd_table_own(t)) {   /* the owner, alone: no lock (fd_table_own) */
+		vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
+		if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+		return f;
+	}
+	uint64_t fl = spin_lock_irq(&t->lock);
+	vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
+	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+
+/* fsync's work for one file: its filesystem written back, then the disks'
+ * caches flushed. fsync(2) and io_uring's FSYNC both come here (io_uring's
+ * wrote nothing back and said 0). */
+int vfs_fsync_inode(vfs_inode_t *in)
+{
+	/* only what has storage behind it: a pipe, socket or character device is
+	 * EINVAL, as Linux says for a file with no fsync (LTP fsync03) */
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode) && !S_ISBLK(in->mode)) return -EINVAL;
+	int r = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	/* the filesystem the file is on, not every mount: one small file's fsync
+	 * wrote back both partitions of a slow USB stick (Nitro 29a froze) */
+	r = ext2_sync_inode_fs(in);
+	if (r > 0) r = 0;                     /* not on ext2 */
+#else
+	(void)in;
+#endif
+	int b = block_flush_all();
+	return r ? r : b;
+}
+
+vfs_file_t *fget(fd_table_t *t, int fd)
+{
+	vfs_file_t *f = fget_raw(t, fd);
+	if (f && (f->flags & O_PATH)) { fput(f); return NULL; }
+	return f;
+}
+
+/* Atomically detach fd and return its file (the caller fputs it), so two
+ * concurrent closes can't both drop the slot's reference. */
+vfs_file_t *fd_remove(fd_table_t *t, int fd)
+{
+	if (!t || fd < 0 || fd >= t->cap) return NULL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
+	if (f) { t->files[fd] = NULL; BM_CLR(t->open_bm, fd); BM_CLR(t->cloexec, fd); }
+	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+
+/* ── file ops ────────────────────────────────────────────── */
+
+int vfs_open(const char *path, int flags, mode_t mode)
+{
+	process_t *p = task_current();
+	if (!p->fds) return -1;
+	flags &= ~O_KEXEC;   /* never from a caller's flags */
+	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p), path, flags, mode);
+}
+
+int vfs_open_exec(const char *path)
+{
+	process_t *p = task_current();
+	if (!p->fds) return -1;
+	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p),
+	                    path, O_RDONLY | O_KEXEC, 0);
+}
+
+/* lexical canonicalization of an absolute path (collapse "//", ".", "..").
+ * Stored in f->path so /proc/self/fd/N (realpath), fchdir and fexecve see a
+ * clean path. Symlinks are already resolved component-by-component by
+ * vfs_dentry_resolve, so this matches the getcwd/chdir model. */
+static void vfs_canon_path(const char *in, char *out, size_t outsz)
+{
+	if (!in || in[0] != '/' || outsz < 2) { if (outsz) out[0] = '\0'; return; }
+	char *o = out, *oend = out + outsz - 1;
+	const char *p = in;
+	while (*p) {
+		while (*p == '/') p++;
+		if (!*p) break;
+		const char *start = p;
+		while (*p && *p != '/') p++;
+		size_t len = (size_t)(p - start);
+		if (len == 1 && start[0] == '.') continue;
+		if (len == 2 && start[0] == '.' && start[1] == '.') {
+			while (o > out && o[-1] != '/') o--;
+			if (o > out) o--;
+			continue;
+		}
+		if (o < oend) *o++ = '/';
+		for (size_t i = 0; i < len && o < oend; i++) *o++ = start[i];
+	}
+	if (o == out) *o++ = '/';
+	*o = '\0';
+}
+
+static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
+                           const char *path, int flags, mode_t mode, char *rp);
+int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
+                 const char *path, int flags, mode_t mode)
+{
+	if (!fds) return -1;
+
+	/* where the walk really went, for f->path: see resolve_walk_rp */
+	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
+	int ret = vfs_open_fds_rp(fds, uid, gid, umask, path, flags, mode, rp);
+	if (rp) kfree(rp);
+	return ret;
+}
+
+/* Is path's last name a procfs fd link (iops->link_file), whatever it names?
+ * Read as vfs_lstat reads it: the parent walked, the name looked up, not followed. */
+static int last_is_fdlink(const char *path)
+{
+	const char *fname;
+	char *pp = vfs_parent_alloc(path, &fname);
+	if (!pp) return 0;
+	if (!fname[0] || (fname[0] == '.' && (!fname[1] || (fname[1] == '.' && !fname[2])))) {
+		kfree(pp);
+		return 0;
+	}
+	vfs_dentry_t *parent = vfs_dentry_resolve(pp);
+	/* a volatile parent (/proc/<pid> reached by /proc/self) sits in the task's
+	 * slot, which the next resolve reuses: go on from the inode */
+	vfs_inode_t *pin = parent ? parent->inode : NULL;
+	kfree(pp);
+	if (!pin) return 0;
+	if (!S_ISDIR(pin->mode) || !pin->iops || !pin->iops->lookup || !vfs_may_search(pin)) {
+		if (!pin->cached) vfs_inode_free(pin);
+		return 0;
+	}
+	vfs_inode_t *in = pin->iops->lookup(pin, fname);
+	if (!pin->cached) vfs_inode_free(pin);
+	if (!in) return 0;
+	int r = S_ISLNK(in->mode) && in->iops && in->iops->link_file;
+	if (!in->cached) vfs_inode_free(in);
+	return r;
+}
+
+/* The inode path's last name is, the name itself rather than where a link
+ * there points: O_PATH | O_NOFOLLOW opens a symlink as itself (Linux). NULL
+ * when the parent or the name is missing or the parent cannot be searched. */
+static vfs_inode_t *lookup_last_nofollow(const char *path)
+{
+	const char *fname;
+	char *pp = vfs_parent_alloc(path, &fname);
+	if (!pp) return NULL;
+	if (!fname[0] || (fname[0] == '.' && (!fname[1] || (fname[1] == '.' && !fname[2])))) {
+		kfree(pp);
+		return NULL;
+	}
+	vfs_dentry_t *parent = vfs_dentry_resolve(pp);
+	vfs_inode_t *pin = parent ? parent->inode : NULL;
+	kfree(pp);
+	if (!pin) return NULL;
+	vfs_inode_t *in = NULL;
+	if (S_ISDIR(pin->mode) && pin->iops && pin->iops->lookup && vfs_may_search(pin))
+		in = pin->iops->lookup(pin, fname);
+	if (!pin->cached) vfs_inode_free(pin);
+	return in;
+}
+
+/* An O_PATH link's file stands in its directory, on that directory's mount:
+ * it takes the mount, st_dev and read-only state from there, as a Linux O_PATH
+ * link's path does. With none, statx() gave no STATX_MNT_ID, and systemd 258+
+ * (which opens each .wants/ link so) took that for an old kernel and loaded
+ * no units at all (EUNATCH). NULL when the directory is gone. */
+static char *vfs_parent_alloc(const char *path, const char **name);
+static vfs_dentry_t *opath_link_dir(const char *path)
+{
+	const char *lname;
+	char *dir = vfs_parent_alloc(path, &lname);
+	if (!dir) return NULL;
+	vfs_dentry_t *d = vfs_dentry_resolve(dir);
+	kfree(dir);
+	return d;
+}
+
+/* O_PATH | O_NOFOLLOW on a symlink: the link's own inode, else NULL */
+static vfs_inode_t *opath_link(const char *path, int flags)
+{
+	if ((flags & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW)) return NULL;
+	vfs_inode_t *li = lookup_last_nofollow(path);
+	if (li && S_ISLNK(li->mode)) return li;
+	if (li && !li->cached) vfs_inode_free(li);
+	return NULL;
+}
+
+/* O_CREAT of a name the walk did not find: make it in its parent directory.
+ * 0 with *dp and *inp set; 1 when someone made it meanwhile (the caller walks
+ * again, once); else -errno. */
+static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
+
+/* vfs_open of a name the walk found nothing behind: with O_NOFOLLOW the last
+ * name being a link is ELOOP, as Linux, also when the link dangles (LTP
+ * openat02: a relative target that resolves nowhere said ENOENT). O_PATH
+ * opens the link itself, and O_CREAT|O_EXCL never follows it (EEXIST below). */
+static int open_nofollow_link(const char *path, int flags, int opath)
+{
+	if (opath || !(flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL))) return 0;
+	vfs_stat_t ls = {0};
+	return vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode) ? -ELOOP : 0;
+}
+
+/* Linux may_open's inode-flag rules for a file that is there: O_TRUNC is a write
+ * (immutable: EPERM; the plain write modes meet vfs_check_perm), and an append-only
+ * file takes writes only with O_APPEND and never a truncate */
+int vfs_open_iflags_refused(const vfs_inode_t *in, int flags)
+{
+	int tr = (flags & O_TRUNC) && S_ISREG(in->mode);
+	if (tr && IS_IMMUTABLE(in)) return -EPERM;
+	if (IS_APPEND(in) && (((flags & 3) != O_RDONLY && !(flags & O_APPEND)) || tr)) return -EPERM;
+	return 0;
+}
+
+/* vfs_open: what refuses a found inode before a file is made for it */
+static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int opath)
+{
+	if (!inode) return -EIO;
+	if (inode->iops == &snapshot_iops) return -ENXIO;   /* names no file to open */
+	/* O_NOATIME: the file's owner or CAP_FOWNER only, as Linux (LTP open02) */
+	if (!opath && (flags & O_NOATIME) && !fs_owner_or_capable(inode->uid, inode->gid)) return -EPERM;
+	if (!opath && (mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
+		return -EACCES;
+	if ((flags & O_DIRECTORY) && !S_ISDIR(inode->mode)) return -ENOTDIR;
+	if (!opath && !inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
+	return 0;
+}
+
+static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
+                       char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
+{
+	/* find parent directory */
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+
+	vfs_dentry_t *parent = resolve_walk_rp(dir_path, NULL, rp);
+	/* the new name sits in the parent's real directory */
+	if (rp && rp[0]) {
+		size_t pl = strlen(rp), fl = strlen(fname);
+		if (pl == 1) pl = 0;   /* parent is the root */
+		if (pl + 1 + fl < PATH_MAX) { rp[pl] = '/'; memcpy(rp + pl + 1, fname, fl + 1); }
+		else rp[0] = '\0';
+	}
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+
+	int pr = vfs_check_perm(parent->inode, MAY_WRITE | MAY_EXEC, uid, gid);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+	if (pr) { kfree(dir_path); return pr; }
+
+	mode_t cmode = prepare_mode(parent->inode, mode, umask);
+	/* /proc, /sys and friends have no create */
+	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
+	uint32_t seq = names_seq_now();
+	vfs_inode_t *inode = NULL;
+	const vfs_iops_t *dio = parent->inode->iops;
+	int cr = dir_dead(parent->inode) ? -ENOENT
+	       : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &inode)
+	       : dio->create(parent->inode, fname, cmode);
+	if (cr != 0) {
+		kfree(dir_path);
+		/* someone created it since the walk: this is then a plain open */
+		if (cr == -17 && !raced) return 1;
+		return cr < -1 ? cr : -5;   /* -1 is a filesystem's bare failure, not EPERM */
+	}
+
+	if (inode) *held = inode;   /* the caller lets go once the open is done */
+	else inode = parent->inode->iops->lookup(parent->inode, fname);
+	if (!inode) { kfree(dir_path); return -EIO; }
+	*inp = inode;
+	/* if a walk cached the new name first, the cache keeps its own copy and the
+	 * file this one (uncached: the file lets it go on close). The cached copy is
+	 * held by nothing here, so an unlink could free it under the file. */
+	*dp = dentry_cache_new(parent, fname, inode, seq);
+	/* not cached (a remove raced the create): the file still opens, as on Linux
+	 * a file unlinked before open returns; its mount, device and flags are the
+	 * parent's, the directory it was made in */
+	if (!*dp) *dp = parent;
+	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
+	kfree(dir_path);
+	return 0;
+}
+
+static void create_unhold(vfs_inode_t *in)
+{
+	if (in && in->iops && in->iops->create_release) in->iops->create_release(in);
+}
+
+/* f->path: where the walk went (rp), else path made canonical. */
+static void file_set_path(vfs_file_t *f, const char *path, const char *rp)
+{
+	/* a truncated path would name some other file to openat and fchdir: too long
+	 * stays empty, which they refuse */
+	if (strlen(path) < sizeof(f->path)) {
+		/* A path that does not fit is no path: cut short it would name another file
+		 * for every openat against this descriptor, which now fails instead. */
+		if (path[0] == '/' && rp && rp[0] && strlen(rp) < sizeof(f->path)) memcpy(f->path, rp, strlen(rp) + 1);
+		else if (path[0] == '/' && strlen(path) < sizeof(f->path)) vfs_canon_path(path, f->path, sizeof(f->path));
+		else if (path[0] != '/' && strlen(path) < sizeof(f->path)) memcpy(f->path, path, strlen(path) + 1);
+	}
+	/* too long for path[]: keep the walked absolute path aside for fchdir */
+	if (!f->path[0] && path[0] == '/' && rp && rp[0] == '/') {
+		size_t rl = strlen(rp);
+		f->lpath = kmalloc(rl + 1);
+		if (f->lpath) memcpy(f->lpath, rp, rl + 1);
+	}
+}
+
+/* O_TMPFILE: a file with no name in d's filesystem, as Linux's vfs_tmpfile:
+ * write and search on the directory, the mode as create gives it; a filesystem
+ * without the operation says EOPNOTSUPP. Without O_EXCL linkat may name it. */
+/* O_TMPFILE is its bit with O_DIRECTORY, never O_CREAT, and for writing, as
+ * Linux's build_open_flags */
+static int tmpfile_flags_ok(int flags)
+{
+	return (flags & (O_TMPFILE_FLAG | O_DIRECTORY | O_CREAT)) == (O_TMPFILE_FLAG | O_DIRECTORY) &&
+	       ((flags & 3) == 1 || (flags & 3) == 2);
+}
+
+static int open_tmpfile(vfs_dentry_t *d, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
+                        int *flags, vfs_inode_t **out)
+{
+	if (!d || !d->inode) return -ENOENT;
+	vfs_inode_t *dir = d->inode;
+	if (!S_ISDIR(dir->mode)) return -ENOTDIR;
+	if (vfs_dentry_readonly(d)) return -EROFS;
+	int pr = vfs_check_perm(dir, MAY_WRITE | MAY_EXEC, uid, gid);
+	if (!pr) pr = ll_check(d, LANDLOCK_ACCESS_FS_MAKE_REG);   /* a file with no name yet is still made here */
+	if (pr) return pr;
+	if (dir_dead(dir)) return -ENOENT;
+	if (!dir->iops || !dir->iops->tmpfile) return -EOPNOTSUPP;
+	int tr = dir->iops->tmpfile(dir, prepare_mode(dir, mode, umask), out);
+	if (tr) return tr;
+	(*out)->linkable = !(*flags & O_EXCL);
+	*flags &= ~(O_TMPFILE_FLAG | O_DIRECTORY | O_EXCL);   /* a regular file from here */
+	return 0;
+}
+
+/* An O_TMPFILE file's f->path: the directory, "#" and its number, as Linux
+ * names one in /proc/self/fd ("/tmp/#123 (deleted)", without the suffix) */
+static void file_set_tmpfile_path(vfs_file_t *f, const char *dir, uint64_t ino)
+{
+	char *tp = kmalloc_buf(PATH_MAX);
+	size_t pl = strlen(dir);
+	if (tp && pl + 24 < PATH_MAX) {
+		char num[21];
+		int n = 0;
+		do { num[n++] = (char)('0' + ino % 10); ino /= 10; } while (ino);
+		memcpy(tp, dir, pl);
+		if (pl > 1 && tp[pl - 1] == '/') pl--;
+		tp[pl++] = '/';
+		tp[pl++] = '#';
+		while (n) tp[pl++] = num[--n];
+		tp[pl] = 0;
+		file_set_path(f, tp, NULL);
+	}
+	if (tp) kfree(tp);
+}
+
+/* The open file for inode, put in fds: the last part of every open (a found
+ * file, a created one, an O_PATH link, an O_TMPFILE file). */
+static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                        unsigned long mflags, int opath, int tmpfile, const char *path,
+                        const char *rp, walk_mnts_t *msp)
+{
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!f) return -ENOMEM;
+	memset(f, 0, sizeof(*f));
+	f->inode    = inode;
+	f->flags    = flags & ~O_CLOEXEC; /* cloexec is per-fd, stored in fd_table */
+	f->mnt_flags = mflags | (d && vfs_dentry_readonly(d) ? MS_RDONLY : 0);
+	f->refcount = 0; /* incremented by fd_alloc */
+	f->bdev     = d ? dentry_bdev_get(d) : NULL;
+	f->sdev     = d ? dentry_sdev(d) : 0;
+	f->mnt      = d ? dentry_mount_hold(d, walk_view(msp)) : NULL;
+	mount_writer_take(f);
+	if (tmpfile) file_set_tmpfile_path(f, path, inode->ino);
+	else file_set_path(f, path, rp);
+	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, msp);
+	f->opened_root = msp->start;
+
+	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
+	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
+	if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last file, a failed open below included */
+	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
+	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
+	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
+
+	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
+	if (opath && S_ISREG(inode->mode) && inode->fops && inode->fops->path_hold) {
+		orc = inode->fops->path_hold(inode, f, flags);
+		if (!orc) f->path_held = 1;
+	}
+	if (orc != 0) {
+		vfs_inode_drop_open(inode);
+		file_free(f);
+		return orc;
+	}
+
+	if (!opath && (flags & 3)) open_count_writer(inode, f);
+	int fd = fd_alloc(fds, f);
+	if (fd < 0) {
+		/* open ran, so its state (a pty pair, a fifo end) needs close */
+		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
+		if (f->path_held && inode->fops->path_release) inode->fops->path_release(f);
+		open_fail(inode, f);
+		return fd;
+	}
+	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
+	if (!opath) notify_file(f, IN_OPEN);
+	return fd;
+}
+
+static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
+                           const char *path, int flags, mode_t mode, char *rp)
+{
+	vfs_inode_t  *inode = NULL;
+	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
+	walk_mnts_t ms;
+	int raced = 0;
+	int existed = 0, ll_notrunc = 0;   /* Landlock: the file was there; ftruncate refused later */
+	/* O_PATH names a file and opens nothing: the other flags do not apply */
+	int opath = (flags & O_PATH) != 0;
+	int tmpfile = (flags & O_TMPFILE_FLAG) != 0;   /* the path names the directory */
+	if (tmpfile && !tmpfile_flags_ok(flags)) return -EINVAL;
+	if (tmpfile) opath = 0;
+	if (opath) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+	vfs_inode_t *as_link = tmpfile ? NULL : opath_link(path, flags);
+again:;
+	/* the one walk gives the mount's flags too (a missing name: those of the
+	 * directory it would be made in) */
+	unsigned long mflags = 0;
+	vfs_dentry_t *d = as_link ? NULL : resolve_walk_ms(path, &mflags, rp, &ms, 0);
+	if (as_link) {
+		inode = as_link;
+		if (flags & O_DIRECTORY) { if (!inode->cached) vfs_inode_free(inode); return -ENOTDIR; }
+		memset(&ms, 0, sizeof ms);
+		rp = NULL;                          /* the link's own name, not where it points */
+		d = opath_link_dir(path);
+		goto make_file;
+	}
+	if (mflags & MS_RDONLY) {
+		int acc = flags & 3;
+		if (acc == O_WRONLY || acc == O_RDWR || (flags & (O_CREAT | O_TRUNC))) {
+			if (vfs_dentry_is_volatile(d)) vfs_inode_free(d->inode);
+			return -EROFS;
+		}
+	}
+	if (tmpfile) {
+		/* Landlock: the nameless file is opened beneath d, by its access mode
+		 * (MAKE_REG is open_tmpfile's own check) */
+		if (task_current() && task_current()->landlock && d) {
+			uint64_t want = ((flags & 3) != O_WRONLY ? LANDLOCK_ACCESS_FS_READ_FILE : 0) |
+			                ((flags & 3) != O_RDONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE : 0);
+			int lr = ll_check(d, want);
+			if (lr) return lr;
+			ll_notrunc = ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
+		}
+		int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &inode);
+		if (tr) return tr;
+		goto make_file;
+	}
+
+	if (!d) {
+		{ int nf = open_nofollow_link(path, flags, opath); if (nf) return nf; }
+		if (!(flags & O_CREAT) || opath) return -ENOENT;
+		/* /proc/self/fd/N whose file has no name left (unlinked, renamed): Linux
+		 * follows the magic link to the open file and creates nothing. The
+		 * caller (sys_open's reopen on ENOENT) opens it, with its own checks */
+		if (!(flags & O_EXCL) && last_is_fdlink(path)) return -ENOENT;
+		/* the last name is a link the walk gave up on as a loop: O_CREAT without
+		 * O_EXCL follows it, so ELOOP, not the EEXIST creating the name gives
+		 * (LTP creat06) */
+		if (!(flags & O_EXCL) && task_current()->walk_err == ELOOP) return -ELOOP;
+
+		int cr = open_create(path, uid, gid, umask, mode, rp, raced, &d, &inode, &held);
+		if (cr == 1) { raced = 1; goto again; }
+		if (cr && (flags & O_EXCL)) {
+			/* the name is there, a link the walk could not follow (dangling, or
+			 * /proc/self/fd/N of an unlinked file): Linux's O_CREAT|O_EXCL never
+			 * follows the last link, so it is EEXIST, not the parent's refusal */
+			vfs_stat_t ls = {0};
+			if (vfs_lstat(path, &ls) == 0) return -EEXIST;
+		}
+		if (cr) return cr;
+	} else {
+		if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
+		inode = d->inode;
+		if (!inode) return -ENOENT; /* negative dentry — no backing inode, ENOENT */
+		if (opath) goto checked;            /* no access is asked for: nothing to check */
+		if (flags & O_NOFOLLOW) {
+			/* note: vfs_lstat re-resolves and may mutate the dentry tree, so
+			 * cache inode above before calling it. */
+			vfs_stat_t ls = {0};
+			if (vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode)) return -ELOOP;
+		}
+		int acc = flags & 3; /* O_ACCMODE */
+		if ((acc != 0 || (flags & O_TRUNC)) && vfs_dentry_readonly(d)) return -EROFS;
+		if ((acc != 0 || (flags & O_TRUNC)) && inode->swapfile) return -ETXTBSY;   /* swap owns its blocks */
+		/* O_TRUNC is a write, even with O_RDONLY (Linux build_open_flags, may_open) */
+		int trunc = (flags & O_TRUNC) != 0;
+		if (S_ISDIR(inode->mode) && (acc == 1 || acc == 2 || trunc)) return -EISDIR;
+		/* O_CREAT names a file: a directory there, or a link to one, is EISDIR
+		 * even for reading (Linux, LTP open11) */
+		if (S_ISDIR(inode->mode) && (flags & O_CREAT)) return -EISDIR;
+		/* check read/write permission on existing file */
+		int accmode = 0;
+		if (acc == 0 || acc == 2) accmode |= MAY_READ;
+		if (acc == 1 || acc == 2 || trunc) accmode |= MAY_WRITE;
+		if (flags & O_KEXEC) accmode = MAY_EXEC;   /* Linux open_exec: MAY_EXEC | MAY_OPEN */
+		int pr = vfs_check_perm(inode, accmode, uid, gid);
+		if (!pr) pr = vfs_open_iflags_refused(inode, flags);
+		if (pr) return pr;
+		existed = 1;
+	}
+checked:
+	/* Landlock, on the file the walk (or the create) ended at; O_PATH asks for no access */
+	if (!opath && task_current() && task_current()->landlock) {
+		int lr = ll_check(d, ll_open_rights(inode, flags, existed));
+		if (lr) { create_unhold(held); return lr; }
+		/* ftruncate later is allowed only if this open could truncate (Linux ABI 3) */
+		ll_notrunc = S_ISREG(inode->mode) && ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
+	}
+
+	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) { create_unhold(held); return rf; } }
+make_file:;
+	int ir = open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
+	if (ir >= 0 && existed && (flags & O_TRUNC)) vfs_remove_privs(inode);   /* a write */
+	create_unhold(held);   /* installed, the file holds it now; failed, it goes (orphaned: freed) */
+	if (ir >= 0 && ll_notrunc) {
+		vfs_file_t *nf = fd_get(fds, ir);
+		if (nf) nf->ll_notrunc = 1;
+	}
+	return ir;
+}
+
+/* ── File leases: fcntl F_SETLEASE ──
+ * A lease is held by an open file description. An open (or truncate) that
+ * conflicts with one - any open against a write lease, an open for writing or a
+ * truncate against a read lease - breaks it: the holder's owner (set to the
+ * caller when the lease was taken, unless F_SETOWN had one) gets F_SETSIG's
+ * signal, SIGIO by default, and the opener waits until the holder downgrades or
+ * lets go, or lease-break-time seconds pass and the kernel does it; with
+ * O_NONBLOCK it gets EWOULDBLOCK at once. As Linux (fs/locks.c). Samba and
+ * NFS servers keep their caches coherent this way. */
+#define LEASE_RD   (0 + 1)   /* F_RDLCK + 1 */
+#define LEASE_WR   (1 + 1)   /* F_WRLCK + 1 */
+#define LEASE_NONE (2 + 1)   /* F_UNLCK + 1: a break's target, the lease removed */
+static spinlock_t lease_lock = SPINLOCK_INIT;
+int vfs_lease_break_time = 45;
+
+static void lease_unlink_locked(vfs_file_t *f)
+{
+	for (vfs_file_t **pp = &f->inode->leases; *pp; pp = &(*pp)->lease_next)
+		if (*pp == f) { *pp = f->lease_next; break; }
+	f->lease_next = NULL;
+	f->lease = f->lease_to = 0;
+}
+
+static void lease_release(vfs_file_t *f)
+{
+	if (!f || !f->lease) return;
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	if (f->lease) lease_unlink_locked(f);
+	spin_unlock_irq(&lease_lock, fl);
+}
+
+/* Is there a lease on in, other than f's, that type would conflict with? */
+static int lease_other_locked(vfs_inode_t *in, vfs_file_t *f)
+{
+	for (vfs_file_t *o = in->leases; o; o = o->lease_next)
+		if (o != f) return 1;
+	return 0;
+}
+
+long vfs_lease_set(vfs_file_t *f, int type)
+{
+	vfs_inode_t *in = f->inode;
+	if (!in || !S_ISREG(in->mode)) return -EINVAL;
+	if (type != 0 && type != 1 && type != 2) return -EINVAL;
+	long r = 0;
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	if (type == 2) {                                   /* F_UNLCK */
+		if (f->lease) lease_unlink_locked(f);
+	} else if (f->lease_to) {
+		/* being broken: only coming down to what the break asks for */
+		if (type == 0 && f->lease_to == LEASE_RD) { f->lease = LEASE_RD; f->lease_to = 0; }
+		else if (!(type == 0 && f->lease == LEASE_RD)) r = -EAGAIN;
+	} else if (type == 0) {                            /* F_RDLCK */
+		/* no writer at all, this file included; no write lease elsewhere */
+		uint32_t mine = f->write_counted ? 1 : 0;
+		if ((f->flags & 3) != 0 || in->write_refs > mine) r = -EAGAIN;
+		for (vfs_file_t *o = in->leases; o && !r; o = o->lease_next)
+			if (o != f && o->lease == LEASE_WR) r = -EAGAIN;
+	} else {                                           /* F_WRLCK */
+		/* open nowhere else: this file is the inode's only open one */
+		if (in->open_refs > 1 || lease_other_locked(in, f)) r = -EAGAIN;
+	}
+	if (!r && type != 2 && !f->lease_to) {
+		if (!f->lease) { f->lease_next = in->leases; in->leases = f; }
+		f->lease = (uint8_t)(type + 1);
+	}
+	spin_unlock_irq(&lease_lock, fl);
+	if (!r && type != 2 && !f->owner) {   /* who the break signals, if F_SETOWN named none */
+		process_t *p = task_current();
+		vfs_file_set_owner(f, p->tgid ? p->tgid : p->pid, 1);   /* F_OWNER_PID */
+	}
+	return r;
+}
+
+/* F_GETLEASE: the lease, or while it is being broken what it must come down to */
+int vfs_lease_get(vfs_file_t *f)
+{
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	int t = f->lease_to ? f->lease_to - 1 : f->lease ? f->lease - 1 : 2;
+	spin_unlock_irq(&lease_lock, fl);
+	return t;
+}
+
+/* Does lease l stand in the way of an open for_write (or for reading)? */
+static int lease_conflicts(vfs_file_t *l, int for_write)
+{
+	return l->lease && (for_write || l->lease == LEASE_WR);
+}
+
+#define LEASE_SIGNAL_MAX 8
+
+/* Break what stands in the way of an open of in (for_write: writing or truncate).
+ * 0 when nothing does any more; -EWOULDBLOCK for nonblock; -EINTR on a signal.
+ * The caller holds the inode (an open reference) and no lock: this may sleep for
+ * lease-break-time. */
+static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock);
+
+/* truncate(2) by name: the inode is held like an open's while the break waits */
+int vfs_lease_break_truncate(vfs_inode_t *in)
+{
+	if (!in || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
+	vfs_walk_done(task_current());
+	int r = lease_break_inner(in, 1, 0);
+	if (vfs_inode_drop_open(in)) vfs_inode_free(in);
+	return r;
+}
+
+int vfs_lease_break(vfs_inode_t *in, int for_write, int nonblock)
+{
+	return lease_break_inner(in, for_write, nonblock);
+}
+
+static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock)
+{
+	if (!in || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	uint8_t target = for_write ? LEASE_NONE : LEASE_RD;
+	for (;;) {
+		vfs_file_t *sig[LEASE_SIGNAL_MAX];
+		int nsig = 0, conflict = 0;
+		uint64_t now = mono_ns(), next = ~0ULL;
+		uint64_t fl = spin_lock_irq(&lease_lock);
+		vfs_file_t *l = in->leases;
+		while (l) {
+			vfs_file_t *nx = l->lease_next;
+			if (!lease_conflicts(l, for_write)) { l = nx; continue; }
+			if (!l->lease_to || l->lease_to < target) {   /* newly broken, or further */
+				if (!l->lease_to)
+					l->lease_deadline = now + (uint64_t)vfs_lease_break_time * 1000000000ULL;
+				l->lease_to = target;
+				if (nsig < LEASE_SIGNAL_MAX) {
+					atomic_fetch_add32((volatile uint32_t *)&l->refcount, 1);
+					sig[nsig++] = l;
+				}
+			}
+			if (!nonblock && now >= l->lease_deadline) {   /* its holder had the time it gets */
+				if (l->lease_to == LEASE_NONE) lease_unlink_locked(l);
+				else { l->lease = LEASE_RD; l->lease_to = 0; }
+			} else {
+				conflict = 1;
+				if (l->lease_deadline < next) next = l->lease_deadline;
+			}
+			l = nx;
+		}
+		spin_unlock_irq(&lease_lock, fl);
+		for (int i = 0; i < nsig; i++) { vfs_file_signal_owner(sig[i]); fput(sig[i]); }
+		if (!conflict) return 0;
+		if (nonblock) return -EWOULDBLOCK;
+		if (task_has_actionable_signal()) return -EINTR;
+		uint64_t poll = now + 10000000ULL;   /* the holder's F_SETLEASE is seen within 10 ms */
+		task_sleep_until_ns(next < poll ? next : poll);
+	}
+}
+
+/* Linux mode_strip_sgid: a group-executable setgid non-directory made in a
+ * setgid directory by someone outside its group, without CAP_FSETID, must not
+ * keep S_ISGID (CVE-2018-13405). */
+static int sgid_strip(mode_t dmode, gid_t dgid, mode_t mode)
+{
+	if (!(dmode & S_ISGID) || S_ISDIR(mode) || (mode & (S_ISGID | 0010)) != (S_ISGID | 0010)) return 0;
+	process_t *p = task_current();
+	fs_cred_t c;
+	fs_cred_task(p, &c);
+	return !fs_in_group(&c, dgid) && !capable_task(p, CAP_FSETID);
+}
+
+/* Linux file_remove_privs (setattr_should_drop_suidgid): a write, truncate or
+ * fallocate on a regular file by a task without CAP_FSETID takes S_ISUID away,
+ * and S_ISGID when it means set-group-ID (group execute set) or the writer is
+ * outside the file's group. It is done as
+ * notify_change with ATTR_FORCE: no permission check, append-only too. */
+static void iattr_stamp_ctime(vfs_iattr_t *a);
+void vfs_remove_privs(vfs_inode_t *in)
+{
+	if (!in || !S_ISREG(in->mode) || !(in->mode & (S_ISUID | S_ISGID))) return;
+	process_t *p = task_current();
+	if (!p || capable_task(p, CAP_FSETID)) return;
+	mode_t m = in->mode & 07777 & ~(mode_t)S_ISUID;
+	if (m & S_ISGID) {
+		/* without group execute it marks mandatory locking: kept for a member */
+		fs_cred_t c;
+		fs_cred_task(p, &c);
+		if ((m & 0010) || !fs_in_group(&c, in->gid)) m &= ~(mode_t)S_ISGID;
+	}
+	if (m == (in->mode & 07777)) return;
+	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = m };
+	iattr_stamp_ctime(&a);
+	if (in->iops && in->iops->setattr) in->iops->setattr(in, &a);
+	else vfs_iattr_apply(in, &a);
+}
+
+/* Linux vfs_prepare_mode: S_ISGID is judged before the umask, which may take
+ * the group execute bit away (LTP creat09 with umask S_IXGRP kept it). */
+static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask)
+{
+	if (dir && sgid_strip(dir->mode, dir->gid, mode)) mode &= ~(mode_t)S_ISGID;
+	return mode & ~umask;
+}
+
+gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode)
+{
+	if (!(dmode & S_ISGID)) return task_fsgid(task_current());
+	if (S_ISDIR(*mode)) { *mode |= S_ISGID; return dgid; }
+	if (sgid_strip(dmode, dgid, *mode)) *mode &= ~(mode_t)S_ISGID;
+	return dgid;
+}
+
+/* ── flock(2): BSD whole-file advisory locks, tied to the open file ──
+ * LOCK_SH=1 LOCK_EX=2 LOCK_NB=4 LOCK_UN=8. The lock follows the open file
+ * description (shared by dup/fork), released when the file is finally closed. */
+static spinlock_t flock_lock = SPINLOCK_INIT;
+
+void vfs_flock_release(vfs_file_t *f)
+{
+	if (!f || !f->inode || !f->flock_held) return;
+	uint64_t fl = spin_lock_irq(&flock_lock);
+	if (f->flock_held == 2 && f->inode->flock_ex == f) f->inode->flock_ex = NULL;
+	else if (f->flock_held == 1 && f->inode->flock_sh > 0) f->inode->flock_sh--;
+	f->flock_held = 0;
+	spin_unlock_irq(&flock_lock, fl);
+}
+
+/* try to acquire LOCK_SH(1)/LOCK_EX(2); 0 = got it, -11 (EWOULDBLOCK) = conflict */
+int vfs_flock_try(vfs_file_t *f, int cmd)
+{
+	if (!f || !f->inode) return -EBADF;
+	vfs_inode_t *in = f->inode;
+	uint64_t fl = spin_lock_irq(&flock_lock);
+	int other_ex = in->flock_ex && in->flock_ex != f;
+	int other_sh = in->flock_sh - (f->flock_held == 1 ? 1 : 0);
+	int conflict = (cmd == 2) ? (other_ex || other_sh > 0) : other_ex;
+	if (conflict) { spin_unlock_irq(&flock_lock, fl); return -EAGAIN; }
+	if (f->flock_held == 2) in->flock_ex = NULL;          /* drop prior hold */
+	else if (f->flock_held == 1) in->flock_sh--;
+	if (cmd == 2) { in->flock_ex = f; f->flock_held = 2; }
+	else          { in->flock_sh++;  f->flock_held = 1; }
+	spin_unlock_irq(&flock_lock, fl);
+	return 0;
+}
+
+/* ── POSIX advisory record locks (fcntl F_SETLK/F_GETLK) ─────────────
+ * Owned by the process (pid); byte ranges; released on close of any fd to the
+ * file and on process exit. A global list — fine for the small lock counts in
+ * practice (sqlite, dpkg). type: 0=F_RDLCK 1=F_WRLCK.
+ * Open file description locks (F_OFD_*) share the table: their owner is the
+ * vfs_file_t address, a kernel pointer and so negative as a long, never a pid.
+ * They go when the last reference to that open file goes. */
+typedef struct posix_lock {
+	void              *inode;
+	long               pid;   /* owner: pid, or (long)file for OFD locks */
+	int                type;
+	int64_t            start, end;
+	struct posix_lock *next;
+} posix_lock_t;
+
+static posix_lock_t *g_plocks = NULL;
+static spinlock_t    plock_lock = SPINLOCK_INIT;
+
+static int pl_overlap(posix_lock_t *l, int64_t s, int64_t e)
+{ return l->start <= e && s <= l->end; }
+
+/* touching or overlapping: [s,e] and l could be one range (an end of
+ * 0x7FFF... is "to EOF and beyond", which has no next byte) */
+#define PL_EOF 0x7FFFFFFFFFFFFFFFLL
+static int pl_touch(posix_lock_t *l, int64_t s, int64_t e)
+{
+	return (e == PL_EOF || l->start <= e + 1) && (l->end == PL_EOF || s <= l->end + 1);
+}
+
+/* Take [start,end] out of pid's records on inode, as Linux does: a record inside
+ * it goes, one that sticks out keeps the part outside, one around it is split in
+ * two. An owner's records never overlap, so a split is the only one touched.
+ * Caller holds plock_lock. -ENOMEM (nothing changed) if the split finds no memory. */
+static int pl_cut(void *inode, long pid, int64_t start, int64_t end)
+{
+	posix_lock_t **pp = &g_plocks;
+	while (*pp) {
+		posix_lock_t *l = *pp;
+		if (l->inode != inode || l->pid != pid || !pl_overlap(l, start, end)) { pp = &l->next; continue; }
+		if (l->start < start && l->end > end) {
+			posix_lock_t *r = kmalloc(sizeof(*r));
+			if (!r) return -ENOMEM;
+			*r = *l;
+			r->start = end + 1;
+			l->end = start - 1;
+			l->next = r;
+			return 0;
+		}
+		if (l->start < start)    { l->end = start - 1; pp = &l->next; }
+		else if (l->end > end)   { l->start = end + 1; pp = &l->next; }
+		else                     { *pp = l->next; kfree(l); }
+	}
+	return 0;
+}
+
+/* returns 0 if granted, -11 (EAGAIN) on conflict; F_UNLCK via vfs_posix_unlock */
+int vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end)
+{
+	uint64_t f = spin_lock_irq(&plock_lock);
+	for (posix_lock_t *l = g_plocks; l; l = l->next) {
+		if (l->inode != inode || l->pid == pid) continue;
+		if (pl_overlap(l, start, end) && (type == 1 || l->type == 1)) {
+			spin_unlock_irq(&plock_lock, f);
+			return -EAGAIN;   /* conflicting lock held by another process */
+		}
+	}
+	/* this pid's own records: one of the same type that touches the range joins
+	 * it, then the range is cut out of the rest and added as one record */
+	posix_lock_t *nl = kmalloc(sizeof(*nl));
+	if (!nl) { spin_unlock_irq(&plock_lock, f); return -ENOMEM; }
+	for (posix_lock_t *l = g_plocks; l; l = l->next) {
+		if (l->inode != inode || l->pid != pid || l->type != type || !pl_touch(l, start, end)) continue;
+		if (l->start < start) start = l->start;
+		if (l->end > end) end = l->end;
+	}
+	if (pl_cut(inode, pid, start, end)) { spin_unlock_irq(&plock_lock, f); kfree(nl); return -ENOMEM; }
+	nl->inode = inode; nl->pid = pid; nl->type = type;
+	nl->start = start; nl->end = end;
+	nl->next = g_plocks; g_plocks = nl;
+	spin_unlock_irq(&plock_lock, f);
+	return 0;
+}
+
+void vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end)
+{
+	uint64_t f = spin_lock_irq(&plock_lock);
+	pl_cut(inode, pid, start, end);
+	spin_unlock_irq(&plock_lock, f);
+}
+
+/* find a lock conflicting with the (type,range) request; returns 1 + fills the
+ * holder's type/range/pid, or 0 if the range is free. */
+int vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid)
+{
+	/* the conflicting record that starts lowest, as Linux's sorted list gives */
+	uint64_t f = spin_lock_irq(&plock_lock);
+	posix_lock_t *c = NULL;
+	for (posix_lock_t *l = g_plocks; l; l = l->next) {
+		if (l->inode != inode || l->pid == pid) continue;
+		if (pl_overlap(l, *start, *end) && (*type == 1 || l->type == 1) && (!c || l->start < c->start))
+			c = l;
+	}
+	if (c) { *type = c->type; *start = c->start; *end = c->end; *holder_pid = c->pid < 0 ? -1 : (int)c->pid; }
+	spin_unlock_irq(&plock_lock, f);
+	return c != NULL;
+}
+
+static void plock_drop(void *inode, long pid, int all)
+{
+	uint64_t f = spin_lock_irq(&plock_lock);
+	posix_lock_t **pp = &g_plocks;
+	while (*pp) {
+		posix_lock_t *l = *pp;
+		if (l->pid == pid && (all || l->inode == inode)) { *pp = l->next; kfree(l); }
+		else pp = &l->next;
+	}
+	spin_unlock_irq(&plock_lock, f);
+}
+
+void vfs_posix_drop_pid(int pid)              { plock_drop(NULL, pid, 1); }
+void vfs_posix_drop_pid_inode(void *in, int pid) { plock_drop(in, pid, 0); }
+void vfs_posix_drop_ofd(vfs_file_t *f)        { plock_drop(NULL, (long)(uintptr_t)f, 1); }
+
+/* drop one reference to an open file; close + free it when the last goes.
+ * Used by SCM_RIGHTS fd-passing to manage in-flight file references. */
+void vfs_file_put(vfs_file_t *f)
+{
+	if (!f) return;
+	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) == 0) {
+		vfs_flock_release(f);
+		vfs_posix_drop_ofd(f);
+		vfs_dnotify_flush(f, NULL);
+		if (!(f->flags & O_PATH)) {     /* an O_PATH file was never opened */
+			notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
+			if (f->inode && f->inode->fops && f->inode->fops->close)
+				f->inode->fops->close(f);
+		}
+		else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
+		deny_write_end(f);
+		if (vfs_inode_drop_open(f->inode))
+			vfs_inode_free(f->inode);
+		file_free(f);
+	}
+}
+
+int vfs_close(int fd)
+{
+	process_t  *p = task_current();
+	vfs_file_t *f = fd_remove(p->fds, fd);   /* atomic detach: only one close wins */
+	if (!f) return -1;
+	if (f->inode && p) vfs_posix_drop_pid_inode(f->inode, (int)p->tgid);
+	if (p) vfs_dnotify_flush(f, p->fds);    /* its dnotify watch ends with the fd */
+	fput(f);
+	return 0;
+}
+
+/* A read moves the file's atime, as Linux's touch_atime: never on a noatime or
+ * read-only mount or for O_NOATIME, not for a directory on a nodiratime one;
+ * on strictatime at every read, else (relatime, the default) only when the
+ * atime is not past the mtime or ctime, or is a day old. REaOS never moved it
+ * (LTP mount03: a read under relatime left it). Regular files and directories. */
+static int ts_ge(int64_t s1, uint32_t n1, int64_t s2, uint32_t n2) { return s1 > s2 || (s1 == s2 && n1 >= n2); }
+void vfs_file_accessed(vfs_file_t *f)
+{
+	vfs_inode_t *in = f ? f->inode : NULL;
+	unsigned long m = f ? f->mnt_flags : 0;
+	if (!in || (f->flags & O_NOATIME) || IS_NOATIME(in) || (m & (MS_NOATIME | MS_RDONLY))) return;
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode)) return;
+	if (S_ISDIR(in->mode) && (m & MS_NODIRATIME)) return;
+	int64_t s, ns;
+	reaos_walltime(&s, &ns);
+	if (!(m & MS_STRICTATIME) && !ts_ge(in->mtime, in->mtime_nsec, in->atime, in->atime_nsec) &&
+	    !ts_ge(in->ctime, in->ctime_nsec, in->atime, in->atime_nsec) && s - in->atime < 24 * 3600)
+		return;
+	if (in->atime == s && in->atime_nsec == (uint32_t)ns) return;
+	vfs_iattr_t a;
+	memset(&a, 0, sizeof a);
+	a.valid = ATTR_ATIME;
+	a.atime = s;
+	a.atime_nsec = (uint32_t)ns;
+	vfs_inode_setattr(in, &a);
+}
+
+ssize_t vfs_read(int fd, void *buf, size_t len)
+{
+	process_t  *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);   /* hold a ref so a sibling close can't free it mid-read */
+	if (!f) return -EBADF;
+	ssize_t r;
+	mode_t m = f->inode->mode;
+	/* Only vfs_open files have these types, so their access mode is real. Without
+	 * this a write-only open reads a file its opener has no read permission on. */
+	if ((S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m) || S_ISFIFO(m)) && (f->flags & 3) == O_WRONLY)
+		r = -9; /* EBADF (a pipe's write end too) */
+	else if (S_ISDIR(m))
+		r = -21; /* EISDIR */
+	else
+		r = (f->inode->fops && f->inode->fops->read)
+		  ? f->inode->fops->read(f, buf, len) : -22; /* EINVAL */
+	if (r > 0) notify_file(f, IN_ACCESS);
+	if (r >= 0 && len) vfs_file_accessed(f);   /* also a read at the end, as filemap_read (LTP mount03) */
+	fput(f);
+	return r;
+}
+
+/* RLIMIT_FSIZE, as Linux: a regular file grows no further than the limit; a
+ * write is cut to it, and one that starts at or past it raises SIGXFSZ and is
+ * EFBIG. The limit was stored and never applied (LTP setrlimit01: 26 bytes
+ * written past a limit of 10). 0, or -EFBIG; *len may shrink. */
+int vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len)
+{
+	process_t *p = task_current();
+	if (!in || !S_ISREG(in->mode) || !p || !p->rlim_set || p->rlim_cur[RLIMIT_FSIZE] == RLIM_INFINITY) return 0;
+	uint64_t lim = p->rlim_cur[RLIMIT_FSIZE];
+	if (pos < 0 || (uint64_t)pos >= lim) {
+		if (*len == 0) return 0;
+		task_signal(p, SIGXFSZ);
+		return -EFBIG;
+	}
+	if ((uint64_t)pos + *len > lim) *len = (size_t)(lim - (uint64_t)pos);
+	return 0;
+}
+
+/* memfd seals (Linux shmem): F_SEAL_WRITE and F_SEAL_FUTURE_WRITE refuse any
+ * write, F_SEAL_GROW one past the end; F_SEAL_SHRINK and F_SEAL_GROW a resize
+ * that way. REaOS stored no seals and F_ADD_SEALS said EINVAL (LTP
+ * memfd_create01). 0 or -EPERM. */
+#define F_SEAL_SHRINK_       0x0002
+#define F_SEAL_GROW_         0x0004
+#define F_SEAL_WRITE_        0x0008
+#define F_SEAL_FUTURE_WRITE_ 0x0010
+int vfs_seal_write(vfs_inode_t *in, uint64_t pos, size_t len)
+{
+	uint32_t s = in ? __atomic_load_n(&in->seals, __ATOMIC_ACQUIRE) : 0;
+	if (!s || !len) return 0;
+	if (s & (F_SEAL_WRITE_ | F_SEAL_FUTURE_WRITE_)) return -EPERM;
+	if ((s & F_SEAL_GROW_) && pos + len > in->size) return -EPERM;
+	return 0;
+}
+
+int vfs_seal_resize(vfs_inode_t *in, uint64_t len)
+{
+	uint32_t s = in ? __atomic_load_n(&in->seals, __ATOMIC_ACQUIRE) : 0;
+	if ((s & F_SEAL_SHRINK_) && len < in->size) return -EPERM;
+	if ((s & F_SEAL_GROW_) && len > in->size) return -EPERM;
+	return 0;
+}
+
+/* write(2) on an open file: the access mode, O_APPEND, an immutable or swap
+ * file, RLIMIT_FSIZE and memfd seals, as Linux's vfs_write and
+ * generic_write_checks; then the write. pos NULL: at the file's position,
+ * which moves, as write(2). Else at *pos through a copy of the file that
+ * leaves the shared position alone, as pwrite(2), and *pos ends past what was
+ * written. write(2), writev(2) and io_uring's writes all come through here,
+ * so none of them can miss a check the others make. */
+ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
+{
+	vfs_file_t c, *w = f;
+	if (pos) { memcpy(&c, f, sizeof c); c.pos = *pos; w = &c; }
+	ssize_t r;
+	mode_t m = f->inode->mode;
+	if ((S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m) || S_ISFIFO(m)) && (f->flags & 3) == O_RDONLY) {
+		r = -9; /* EBADF */
+	} else if (!f->inode->fops || !f->inode->fops->write) {
+		r = -22; /* EINVAL */
+	} else if (f->inode->swapfile) {
+		r = -ETXTBSY;   /* opened before swapon: swap owns its blocks now */
+	} else {
+		/* O_APPEND: each write lands at end of file, regardless of the seek pos. */
+		if ((f->flags & O_APPEND) && S_ISREG(f->inode->mode))
+			w->pos = (off_t)f->inode->size;
+		r = IS_IMMUTABLE(f->inode) ? -EPERM : 0;   /* Linux generic_write_checks */
+		if (!r) r = vfs_fsize_check(f->inode, w->pos, &len);
+		if (!r) r = vfs_seal_write(f->inode, (uint64_t)w->pos, len);
+		if (!r && len) vfs_remove_privs(f->inode);
+		uint64_t was = (uint64_t)f->inode->size;
+		if (!r) r = f->inode->fops->write(w, buf, len);
+		if (r > 0 && S_ISREG(m) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
+	}
+	if (r > 0) notify_file(f, IN_MODIFY);
+	if (pos) *pos = c.pos;
+	return r;
+}
+
+ssize_t vfs_write(int fd, const void *buf, size_t len)
+{
+	process_t  *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);
+	if (!f) return -EBADF;
+	ssize_t r = vfs_file_write(f, buf, len, NULL);
+	fput(f);
+	return r;
+}
+
+/* pread and pwrite: I/O at a given offset that leaves the file's position as
+ * it was. The position belongs to the open file, which every thread (and every
+ * process after fork) holding the descriptor shares. Moving it there and back,
+ * as these used to, let threads move it under each other: four threads reading
+ * one file got another block's bytes several times a second, and libext2fs,
+ * which reads bitmaps that way, made e2fsck report damage that was not on the
+ * disk (Casper, 11-27). A pwrite racing the same way lands in the wrong place.
+ * The I/O goes through a copy of the open file with a position of its own: the
+ * filesystem sees the same inode, flags and private data, and the shared
+ * position is never touched. A file with its own seek sets the copy's. */
+static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
+{
+	if (off < 0) return -EINVAL;
+	process_t  *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);
+	if (!f) return -EBADF;
+	ssize_t r;
+	mode_t m = f->inode->mode;
+	vfs_file_t c;
+	if (S_ISFIFO(m) || (m & 0xF000) == 0xC000 /* socket */ || (S_ISCHR(m) && !(f->inode->fops && f->inode->fops->seek))) {
+		r = -ESPIPE;
+	} else if (S_ISDIR(m)) {
+		r = write ? -EBADF : -EISDIR;
+	} else if ((S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m)) && (f->flags & 3) == (write ? O_RDONLY : O_WRONLY)) {
+		r = -EBADF;
+	} else if (!f->inode->fops || !(write ? (void *)f->inode->fops->write : (void *)f->inode->fops->read)) {
+		r = -EINVAL;
+	} else if (write && f->inode->swapfile) {
+		r = -ETXTBSY;
+	} else {
+		memcpy(&c, f, sizeof c);
+		/* Linux: on an O_APPEND file pwrite appends whatever the offset */
+		if (write && (f->flags & O_APPEND) && S_ISREG(m)) off = (off_t)f->inode->size;
+		c.pos = off;
+		r = 0;
+		if (f->inode->fops->seek) {
+			off_t at = f->inode->fops->seek(&c, off, SEEK_SET);
+			if (at < 0) r = at;
+		}
+		if (!r && write && IS_IMMUTABLE(f->inode)) r = -EPERM;   /* Linux generic_write_checks */
+		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
+		if (!r && write) r = vfs_seal_write(f->inode, (uint64_t)off, len);
+		if (!r && write && len) vfs_remove_privs(f->inode);
+		uint64_t was = (uint64_t)f->inode->size;
+		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
+		/* the copy only moves the offset: per-open state the read or write
+		 * set (sysfs's "read since open" for POLLPRI) belongs to the file */
+		if (c.priv != f->priv) f->priv = c.priv;
+		if (r > 0 && write && S_ISREG(f->inode->mode) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
+	}
+	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
+	if (r >= 0 && len && !write) vfs_file_accessed(f);
+	fput(f);
+	return r;
+}
+
+ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off)         { return vfs_pio(fd, buf, len, off, 0); }
+ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off)  { return vfs_pio(fd, (void *)buf, len, off, 1); }
+
+/* the call with the task's file I/O buffers taken for the kernel's (hal.h) */
+#define VFS_KBUF(call) ({ int k_ = fop_kbuf_enter(); ssize_t r_ = (call); fop_kbuf_leave(k_); r_; })
+ssize_t vfs_kread(vfs_file_t *f, void *kbuf, size_t len)        { return VFS_KBUF(f->inode->fops->read(f, kbuf, len)); }
+ssize_t vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len) { return VFS_KBUF(f->inode->fops->write(f, kbuf, len)); }
+ssize_t vfs_kread_fd(int fd, void *kbuf, size_t len)            { return VFS_KBUF(vfs_read(fd, kbuf, len)); }
+ssize_t vfs_kwrite_fd(int fd, const void *kbuf, size_t len)     { return VFS_KBUF(vfs_write(fd, kbuf, len)); }
+
+off_t vfs_seek(int fd, off_t off, int whence)
+{
+	process_t  *p = task_current();
+	vfs_file_t *f = fd_get(p->fds, fd);
+	if (!f) return -EBADF;
+
+	/* pipes are not seekable; a character device only when its driver says how
+	 * (Linux: /dev/null, zero and full answer 0) */
+	if (f->inode && (f->inode->mode & 0170000) == 0010000) return -ESPIPE;   /* S_IFIFO */
+	if (f->inode && (f->inode->mode & 0170000) == 0020000 &&
+	    !(f->inode->fops && f->inode->fops->seek)) return -ESPIPE;          /* S_IFCHR */
+	if (f->inode && (f->inode->mode & 0170000) == 0140000) return -ESPIPE;   /* S_IFSOCK: pread/pwrite too */
+
+	off_t newpos;
+	if ((whence == SEEK_DATA || whence == SEEK_HOLE) && f->inode && S_ISREG(f->inode->mode)) {
+		/* before a filesystem's own seek (ext2, ntfs know only SET/CUR/END):
+		 * one that knows its holes says where they are; any other regular file
+		 * is data up to EOF, where the one hole is (Linux's
+		 * generic_file_llseek_size); an offset at or past EOF is ENXIO */
+		if (f->inode->fops && f->inode->fops->seek_data) {
+			newpos = f->inode->fops->seek_data(f->inode, off, whence == SEEK_HOLE);
+			if (newpos < 0) return newpos;
+		} else {
+			if (off < 0 || (uint64_t)off >= f->inode->size) return -ENXIO;
+			newpos = whence == SEEK_HOLE ? (off_t)f->inode->size : off;
+		}
+		f->pos = newpos;
+		return newpos;
+	}
+
+	if (f->inode->fops && f->inode->fops->seek)
+		return f->inode->fops->seek(f, off, whence);
+
+	switch (whence) {
+	case SEEK_SET: newpos = off; break;
+	case SEEK_CUR: newpos = f->pos + off; break;
+	case SEEK_END: newpos = (off_t)f->inode->size + off; break;
+	default:       return -EINVAL;
+	}
+	if (newpos < 0) return -EINVAL;
+	f->pos = newpos;
+	return newpos;
+}
+
+int vfs_mkdir(const char *path, mode_t mode)
+{
+	/* An existing target is EEXIST even on a read-only mount: mkdir -p walks every
+	 * parent, and a session's read-only root must not stop it at the first one. */
+	if (vfs_dentry_resolve(path)) return -EEXIST;
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+
+	const char *dname;
+	char *dir_path = vfs_parent_alloc(path, &dname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(dname)) { kfree(dir_path); return -ENAMETOOLONG; }
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }   /* mkdirp callers go by ENOENT */
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+
+	process_t *p = task_current();
+	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_DIR);
+	if (pr) { kfree(dir_path); return pr; }
+	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
+
+	mode_t cmode = mode & ~fs_umask_of((struct process *)p);
+	uint32_t seq = names_seq_now();
+	int mr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mkdir(parent->inode, dname, cmode);
+	if (mr != 0) { kfree(dir_path); return mr < -1 ? mr : -1; }   /* a racing mkdir -p needs EEXIST */
+
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, dname);
+	dentry_adopt(parent, dname, in, seq);
+	if (vfs_inotify_hook && vfs_inotify_users)
+		vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/ | IN_ISDIR, dname);
+	kfree(dir_path);
+	return 0;
+}
+
+int vfs_mkfifo(const char *path, mode_t mode)
+{
+	/* An existing target is EEXIST even on a read-only mount: mkdir -p walks every
+	 * parent, and a session's read-only root must not stop it at the first one. */
+	if (vfs_dentry_resolve(path)) return -EEXIST;
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+	if (!parent->inode->iops->mknod) { kfree(dir_path); return -1; } /* fs doesn't support mknod */
+	process_t *p = task_current();
+	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_FIFO);
+	if (pr) { kfree(dir_path); return pr; }
+
+	mode_t cmode = (prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p)) & 07777) | S_IFIFO;
+	uint32_t seq = names_seq_now();
+	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
+	if (r != 0) { kfree(dir_path); return r; }
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+	dentry_adopt(parent, fname, in, seq);
+	kfree(dir_path);
+	return 0;
+}
+
+/* mknod(S_IFREG): a regular file made and not opened, as Linux's vfs_create
+ * from mknod. It went through open(O_CREAT | O_WRONLY): an existing name was
+ * no error (Linux: EEXIST), and under Landlock the open asked for WRITE_FILE,
+ * which a sandbox granted MAKE_REG alone does not have (LTP landlock04). */
+int vfs_mkreg(const char *path, mode_t mode)
+{
+	if (vfs_dentry_resolve(path)) return -EEXIST;
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; }
+	const vfs_iops_t *dio = parent->inode->iops;
+	if (!dio->create && !(dio->create_open && dio->create_release)) { kfree(dir_path); return -EACCES; }   /* /proc and the like */
+	process_t *p = task_current();
+	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+	if (pr) { kfree(dir_path); return pr; }
+	mode_t cmode = prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p));
+	uint32_t seq = names_seq_now();
+	vfs_inode_t *held = NULL;
+	int r = dir_dead(parent->inode) ? -ENOENT
+	      : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &held)
+	      : dio->create(parent->inode, fname, cmode);
+	if (r != 0) { kfree(dir_path); return r < -1 ? r : -EIO; }
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+	dentry_adopt(parent, fname, in, seq);
+	if (held) create_unhold(held);
+	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
+	kfree(dir_path);
+	return 0;
+}
+
+/* mknod for character/block device nodes (S_IFCHR/S_IFBLK) — routes to the
+ * driver registered for that major:minor (devfs registry). */
+int vfs_mknod(const char *path, mode_t mode, dev_t dev)
+{
+	/* An existing target is EEXIST even on a read-only mount: mkdir -p walks every
+	 * parent, and a session's read-only root must not stop it at the first one. */
+	if (vfs_dentry_resolve(path)) return -EEXIST;
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+	if (!parent->inode->iops->mknod) { kfree(dir_path); return -1; }
+	process_t *p = task_current();
+	/* EPERM: device nodes take CAP_MKNOD; anyone may leave a socket name */
+	if (p && !capable_task((struct process *)p, CAP_MKNOD) && (mode & 0170000) != 0140000) {
+		kfree(dir_path);
+		return -EPERM;
+	}
+	int pr = vfs_check_perm(parent->inode, MAY_WRITE, task_fsuid(p), task_fsgid(p));
+	if (!pr) pr = ll_check(parent, ll_make_right(mode));   /* a unix socket's bind comes here too */
+	if (pr) { kfree(dir_path); return pr; }
+
+	uint32_t seq = names_seq_now();
+	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, mode, dev);
+	if (r != 0) { kfree(dir_path); return r; }
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+	dentry_adopt(parent, fname, in, seq);
+	kfree(dir_path);
+	return 0;
+}
+
+static int dentry_child_pinned(vfs_dentry_t *dir, const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *c = dentry_child_find(dir, name);
+	/* in a directory that caches nothing, a name is kept only for a mount
+	 * (walk_kept): one on a file below a cgroup holds the cgroup's directory
+	 * too, which an rmdir would otherwise drop from under the mount */
+	int pinned = c && (c->pins || (dir->inode && dir->inode->no_cache && dentry_tree_pinned(c)));
+	spin_unlock_irq(&vfs_lock, f);
+	return pinned;
+}
+
+int vfs_unlink(const char *path)
+{
+	return vfs_remove(path, -1);
+}
+
+/* want_dir: 1 rmdir, 0 unlink, -1 any (the kernel's own removes). A filesystem
+ * with ->remove checks the kind under its lock: the caller's lstat ran
+ * unlocked, and a name that turned into another kind since was removed anyway
+ * (rmdir took a file a racing creat had made). */
+int vfs_remove(const char *path, int want_dir)
+{
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (parent && parent->inode && vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+	if (!parent || !parent->inode || !parent->inode->iops || !parent->inode->iops->unlink) {
+		kfree(dir_path); return -ENOENT;
+	}
+
+	int pr = may_change(parent->inode);
+	if (!pr && task_current() && task_current()->landlock) {
+		/* rmdir needs REMOVE_DIR, unlink REMOVE_FILE; the kernel's own removes
+		 * go by what the name is */
+		uint64_t right = want_dir == 1 ? LANDLOCK_ACCESS_FS_REMOVE_DIR : LANDLOCK_ACCESS_FS_REMOVE_FILE;
+		if (want_dir < 0 && parent->inode->iops->lookup) {
+			vfs_inode_t *vi = parent->inode->iops->lookup(parent->inode, fname);
+			if (vi) { right = ll_remove_right(vi->mode); if (!vi->cached) vfs_inode_free(vi); }
+		}
+		pr = ll_check(parent, right);
+	}
+	if (pr) { kfree(dir_path); return pr; }
+	if (dentry_child_pinned(parent, fname)) { kfree(dir_path); return -EBUSY; } /* EBUSY */
+	pr = delete_denied(parent->inode, fname);
+	if (pr) { kfree(dir_path); return pr; }
+
+	uint32_t isdir = 0;
+	if (vfs_inotify_hook && vfs_inotify_users && parent->inode->iops->lookup) {
+		vfs_inode_t *vi = parent->inode->iops->lookup(parent->inode, fname);
+		if (vi) { isdir = S_ISDIR(vi->mode) ? IN_ISDIR : 0; if (!vi->cached) vfs_inode_free(vi); }
+	}
+	vfs_dentry_t *detached = names_detach(parent, fname);
+	hook_pause(16);   /* test kernels: a second remove of the name lands here */
+	int r = want_dir >= 0 && parent->inode->iops->remove
+	        ? parent->inode->iops->remove(parent->inode, fname, want_dir)
+	        : parent->inode->iops->unlink(parent->inode, fname);
+	/* Every filesystem names a missing name -ENOENT; -1 is EPERM. The VFS used to
+	 * guess (a name still there after the call: EPERM), and a name re-created by
+	 * a racing task turned a plain ENOENT into EPERM (rmdirrace on ramfs). */
+	names_settle(parent, fname, detached, r == 0);
+	if (r == 0 && vfs_inotify_hook) {
+		/* a file's link count changed (IN_ATTRIB), its name went, then the file */
+		if (!isdir && vfs_inotify_users) vfs_inotify_hook(path, IN_ATTRIB, NULL);
+		vfs_inotify_hook(dir_path, 0x00000200 /*IN_DELETE*/ | isdir, fname);
+		if (vfs_inotify_users) vfs_inotify_hook(path, IN_DELETE_SELF, NULL);   /* and its watch goes */
+	}
+	kfree(dir_path);
+	return r;
+}
+
+/* write a file from kernel data without going through the fd table */
+int vfs_kernel_install(const char *path, const void *data, size_t len)
+{
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	kfree(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops || not_dir(parent)) return -1;
+
+	if (parent->inode->iops->create(parent->inode, fname, 0755) != 0) return -1;
+
+	vfs_inode_t *inode = parent->inode->iops->lookup(parent->inode, fname);
+	if (!inode) return -1;
+	vfs_dentry_create(parent, fname, inode);
+
+	if (!inode->fops || !inode->fops->write) return -1;
+
+	vfs_file_t f = {0};
+	f.inode = inode;
+	f.pos   = 0;
+	f.flags = O_WRONLY;
+
+	if (vfs_kwrite(&f, data, len) == (ssize_t)len) return 0;
+	vfs_unlink(path);   /* a part of the file is no file, and its pages go back */
+	return -1;
+}
+
+int vfs_symlink(const char *target, const char *linkpath)
+{
+	if (vfs_path_mnt_flags(linkpath) & MS_RDONLY) return -EROFS;
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(linkpath, &fname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	kfree(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) return -1;
+	if (not_dir(parent)) return -ENOTDIR;
+	if (!parent->inode->iops->symlink) return -EPERM;   /* a filesystem without symlinks (vfat): EPERM, as Linux */
+	if (vfs_dentry_readonly(parent)) return -EROFS;
+	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_SYM);
+	if (pr) return pr;
+
+	vfs_stat_t ls = {0};
+	if (vfs_lstat(linkpath, &ls) == 0) return -EEXIST;   /* filesystems report it as a bare -1 */
+	uint32_t seq = names_seq_now();
+	int sr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->symlink(parent->inode, fname, target);
+	if (sr) return sr < -1 ? sr : -5;
+
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+	dentry_adopt(parent, fname, in, seq);
+	return 0;
+}
+
+/* One inode's attributes: what its filesystem says, else the inode's own
+ * fields, plus the storage a regular file holds when its filesystem knows it
+ * (tmpfs: the pages present, so a sparse or punched file shows fewer blocks
+ * than its size, as on Linux). stat, lstat, fstat and statx all come here. */
+int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
+{
+	memset(out, 0, sizeof(*out));
+	int rc = 0;
+	if (in->iops && in->iops->stat) {
+		rc = in->iops->stat(in, out);
+	} else {
+		out->ino   = in->ino;
+		out->mode  = in->mode;
+		out->nlink = in->nlink;
+		out->uid   = in->uid;
+		out->gid   = in->gid;
+		out->size  = in->size;
+		out->rdev  = in->rdev;
+	}
+	if (in->deferred_unlink && !S_ISDIR(out->mode) && !in->nlink) out->unlinked = 1;
+	out->rmdir_own = in->rmdir_own;
+	if (!out->blocks_known && S_ISREG(out->mode) && in->fops && in->fops->alloc_bytes) {
+		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
+		out->blocks_known = 1;
+	}
+	/* statx attributes from the inode flags, as ext4_getattr and shmem_getattr:
+	 * compressed, immutable, append and nodump share their bits with FS_*_FL */
+	if (in->iops && in->iops->fileattr_get) {
+		vfs_fileattr_t fa = { 0 };
+		if (in->iops->fileattr_get(in, &fa) == 0) {
+			const uint32_t statx_fl = 0x04 | 0x10 | 0x20 | 0x40;
+			out->attributes = fa.flags & statx_fl;
+			out->attributes_mask = fa.mask & statx_fl;
+		}
+	}
+	return rc;
+}
+
+/* st_nlink: what the filesystem said; 0 for a file with no name left (Linux
+ * reports 0 for a file open after its last unlink, and for O_TMPFILE); a
+ * filesystem that leaves nlink unset reads as 1 */
+uint32_t vfs_stat_nlink(const vfs_stat_t *vs)
+{
+	if (vs->unlinked) return 0;
+	return vs->nlink ? vs->nlink : 1;
+}
+
+uint64_t vfs_stat_blocks(const vfs_stat_t *vs)
+{
+	return vs->blocks_known ? vs->blocks : (vs->size + 511) / 512;
+}
+
+int vfs_stat(const char *path, vfs_stat_t *out)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d) return -1;
+	/* For volatile (no_cache) nodes d is the task's slot, which the next resolve
+	 * reuses: operate solely on the inode. */
+	vfs_inode_t *in = d->inode;
+	if (!in) return -1;
+	int rc = vfs_inode_getattr(in, out);
+	out->sdev = dentry_sdev(d);
+	if (!in->cached) vfs_inode_free(in);
+	return rc;
+}
+
+/* Like vfs_stat, but does NOT follow a final symlink (lstat): resolve the parent
+ * directory, then look up the last component directly so a symlink reports as
+ * S_IFLNK instead of its target. */
+int vfs_lstat(const char *path, vfs_stat_t *out)
+{
+	int len = (int)strlen(path);
+	const char *slash = path + (len > 0 ? len - 1 : 0);
+	while (slash > path && *slash != '/') slash--;
+	if (slash[1] == '\0') return vfs_stat(path, out);   /* trailing slash / root */
+
+	const char *fname;
+	char *parent_path = vfs_parent_alloc(path, &fname);
+	if (!parent_path) return -ENOMEM;
+
+	/* "." and ".." are not real directory entries (filesystems synthesize them
+	 * only in readdir); they are resolved by the path walker. They can never be
+	 * symlinks, so lstat == stat — defer to the full resolver instead of a
+	 * doomed lookup() of a literal "." against the parent. */
+	if ((fname[0] == '.' && fname[1] == '\0') ||
+	    (fname[0] == '.' && fname[1] == '.' && fname[2] == '\0')) {
+		kfree(parent_path);
+		return vfs_stat(path, out);
+	}
+
+	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
+	/* A volatile parent (e.g. /proc/<pid> reached via /proc/self) comes back in the
+	 * task's slot, which the next resolve reuses: drive the lookup from the inode. */
+	vfs_inode_t *pin = parent ? parent->inode : NULL;
+	uint32_t psdev = parent ? dentry_sdev(parent) : 0;
+	kfree(parent_path);
+	if (!parent) return -1;
+	if (pin && !S_ISDIR(pin->mode)) walk_fail(ENOTDIR);
+	if (!pin || !S_ISDIR(pin->mode) || !pin->iops || !pin->iops->lookup || !vfs_may_search(pin)) {
+		if (pin && !pin->cached) vfs_inode_free(pin);
+		return -1;
+	}
+	vfs_inode_t *in = pin->iops->lookup(pin, fname);
+	if (!pin->cached) vfs_inode_free(pin);
+	if (!in) return -1;
+
+	int rc = vfs_inode_getattr(in, out);
+	/* a symlink is on its directory's filesystem; anything else may be a mount
+	 * point, whose stat is the mounted root's, mode, owner and inode number
+	 * included: the lookup above gave the directory under the mount, and
+	 * "ls -ld /tmp" after "mount -t tmpfs tmpfs /tmp" showed that one's 0755
+	 * while the mounted root was 1777 */
+	if (S_ISLNK(out->mode)) {
+		out->sdev = psdev;
+	} else {
+		vfs_dentry_t *d = vfs_dentry_resolve(path);
+		uint32_t dsdev = d ? dentry_sdev(d) : 0;
+		if (d && d->inode && d->inode != in && (d->inode->ino != in->ino || (dsdev && dsdev != psdev)))
+			rc = vfs_inode_getattr(d->inode, out);
+		out->sdev = dsdev ? dsdev : psdev;
+	}
+	if (!in->cached) vfs_inode_free(in);
+	return rc;
+}
+
+/* For names kept outside the filesystem, which still sit behind its directories.
+ * -2 and walk_denied when one refuses; a path leading nowhere is the caller's. */
+int vfs_path_searchable(const char *path)
+{
+	const char *name;
+	char *dir = vfs_parent_alloc(path, &name);
+	if (!dir) return -ENOMEM;
+	vfs_dentry_t *d = vfs_dentry_resolve(dir);
+	kfree(dir);
+	process_t *p = task_current();
+	if (not_dir(d)) return -ENOTDIR;
+	if (d ? (d->inode && !vfs_may_search(d->inode)) : p->walk_denied) return -ENOENT;
+	return 0;
+}
+
+/* A walk that ends in a directory the dentry cache does not keep hands the
+ * caller an inode of its own (cached 0); the caller frees it. */
+static void put_walked(vfs_inode_t *in)
+{
+	if (in && !in->cached) vfs_inode_free(in);
+}
+
+/* Renames go one at a time, so the ancestry check below sees the tree the move
+ * lands in: two tasks moving p into q and q into p would each pass it alone, and
+ * a name looked up as a file could be a directory by the time it moves. Linux
+ * serialises cross-directory renames with s_vfs_rename_mutex. */
+static mutex_t rename_dir_lock = MUTEX_INIT;
+
+/* 1 if the directory numbered ino is d or one of d's ancestors inside the mount
+ * rooted at top (NULL: the tree no mount claims). Dentries, not path strings: a
+ * symlink or ".." in the new path reaches the moved directory under another
+ * spelling. */
+static int dentry_under(vfs_dentry_t *d, uint64_t ino, vfs_dentry_t *top)
+{
+	int hit = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_dentry_t *p = d; p && !hit; p = p->parent) {
+		hit = p->inode && p->inode->ino == ino;
+		if (p == top) break;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return hit;
+}
+
+/* RENAME_EXCHANGE's names after the filesystem swapped them: each cached
+ * dentry takes the other's name and parent, tasks standing in either directory
+ * follow it, and inotify hears both moves. The two lists were detached before
+ * the swap (names_detach), under rename_dir_lock. */
+static void rename_exchange_commit(vfs_dentry_t *op, const char *on, vfs_dentry_t *a,
+                                   vfs_dentry_t *np, const char *nn, vfs_dentry_t *b)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	dentry_names_seq++;
+	struct { vfs_dentry_t *list, *to; const char *name; } mv[2] = { { a, np, nn }, { b, op, on } };
+	for (int k = 0; k < 2; k++) {
+		vfs_dentry_t *list = mv[k].list;
+		while (list) {
+			vfs_dentry_t *d = list;
+			list = d->next;
+			d->next = NULL;
+			int n = 0;
+			while (mv[k].name[n] && n < 254) n++;
+			memcpy(d->name, mv[k].name, n);
+			d->name[n] = '\0';
+			if (mv[k].to && !vfs_dentry_is_volatile(mv[k].to)) dentry_link(mv[k].to, d);
+			else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
+		}
+	}
+	names_settle_locked(op, on, NULL, 0);
+	names_settle_locked(np, nn, NULL, 0);
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+static void rename_exchange_notify(const char *old_path, const char *new_path, int odir, int ndir,
+                                   const char *old_dir, const char *on, const char *new_dir, const char *nn)
+{
+	/* the tasks in either directory go with it: through a name neither has */
+	if (odir || ndir) {
+		char *mark = kmalloc(PATH_MAX);
+		if (mark) {
+			size_t l = strlen(old_path);
+			if (l + 8 < PATH_MAX) {
+				memcpy(mark, old_path, l);
+				memcpy(mark + l, "/\x01xchg", 7);
+				mark[l + 7] = '\0';
+				vfs_dentry_t *root = fs_root_of(task_current());
+				if (odir) fs_rename_cwds(root, old_path, mark);
+				if (ndir) fs_rename_cwds(root, new_path, old_path);
+				if (odir) fs_rename_cwds(root, mark, new_path);
+			}
+			kfree(mark);
+		}
+	}
+	if (vfs_inotify_hook && vfs_inotify_users) {
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(old_dir, 0x00000040 | (odir ? IN_ISDIR : 0), on);
+		vfs_inotify_hook(new_dir, 0x00000080 | (odir ? IN_ISDIR : 0), nn);
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(new_dir, 0x00000040 | (ndir ? IN_ISDIR : 0), nn);
+		vfs_inotify_hook(old_dir, 0x00000080 | (ndir ? IN_ISDIR : 0), on);
+	}
+}
+
+/* A rename the filesystem made: tasks in a moved directory follow it, inotify
+ * hears the move, the target's cached name goes and the moved dentry takes it. */
+static void rename_commit(const char *old_path, const char *new_path, int moving_dir,
+                          const char *old_dir, const char *old_name, const char *new_dir,
+                          const char *new_name, vfs_dentry_t *old_parent, vfs_dentry_t *new_parent,
+                          int same_dir, vfs_dentry_t *tdetached)
+{
+	if (moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
+	if (vfs_inotify_hook && vfs_inotify_users) {
+		uint32_t isdir = moving_dir ? IN_ISDIR : 0;
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(old_dir, 0x00000040 /*IN_MOVED_FROM*/ | isdir, old_name);
+		vfs_inotify_hook(new_dir, 0x00000080 /*IN_MOVED_TO*/   | isdir, new_name);
+		/* MOVE_SELF's name is where it went: watches on and under it follow */
+		vfs_inotify_hook(old_path, IN_MOVE_SELF, new_path);
+	}
+	{
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		/* the target's name goes and the moved dentry takes it in one hold of
+		 * the lock: in between, a walk could cache the new name a second time */
+		names_settle_locked(new_parent, new_name, tdetached, 1);
+		dentry_names_seq++;
+		/* detach the moved dentry from its old parent's child list (a volatile
+		 * parent keeps none, and the slot may hold the new parent by now) */
+		vfs_dentry_t *d = old_parent ? dentry_child_find(old_parent, old_name) : NULL;
+		if (d) {
+			int nlen = 0;
+			while (new_name[nlen] && nlen < 254) nlen++;
+			dhash_remove(d);   /* hashed by its name: rehashed under the new one */
+			memcpy(d->name, new_name, nlen);
+			d->name[nlen] = '\0';
+			if (!same_dir) {
+				dentry_unlink(d);
+				dentry_link(new_parent, d);
+			} else {
+				dhash_insert(d);
+			}
+		}
+		spin_unlock_irq(&vfs_lock, f);
+	}
+}
+
+int vfs_rename(const char *old_path, const char *new_path)
+{
+	return vfs_rename_flags(old_path, new_path, 0);
+}
+
+/* rename, and renameat2's NOREPLACE and EXCHANGE: those two are done by the
+ * filesystem in one step under its own lock (rename2), so no other task sees a
+ * moment with one name missing or the target made in between; a filesystem
+ * without it refuses them (EINVAL), as Linux. */
+int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
+{
+	int dir_locked = 0;
+	int xchg = (flags & VFS_RENAME_EXCHANGE) != 0;
+	const char *old_name, *new_name;
+	char *old_dir = vfs_parent_alloc(old_path, &old_name);
+	char *new_dir = vfs_parent_alloc(new_path, &new_name);
+	vfs_inode_t *old_in = NULL, *new_in = NULL;
+	int ret;
+	if (!old_dir || !new_dir) { ret = -ENOMEM; goto out; }
+	/* from here to the dentry update the tree holds still for every rename:
+	 * what is a directory, and where it stands, is decided under the lock */
+	mutex_lock(&rename_dir_lock);
+	dir_locked = 1;
+	/* a directory takes along the tasks standing in it (fs_rename_cwds); looked
+	 * up before the parents, whose dentries a later walk may reuse */
+	vfs_stat_t mst, tst;
+	int old_ok = vfs_lstat(old_path, &mst) == 0;
+	int moving_dir = old_ok && S_ISDIR(mst.mode);
+	/* the target must be of the same kind, as Linux: a file over a directory is
+	 * EISDIR, a directory over a file ENOTDIR (LTP rename05, rename07: the
+	 * filesystem replaced it). Two names of one file: nothing to do. */
+	int new_ok = old_ok && vfs_lstat(new_path, &tst) == 0;
+	int target_dir = new_ok && S_ISDIR(tst.mode);
+	if (xchg && old_ok && !new_ok) { ret = -ENOENT; goto out; }   /* both names must be there */
+	if (new_ok) {
+		if (tst.sdev && tst.ino == mst.ino && tst.sdev == mst.sdev) { ret = 0; goto out; }   /* sdev 0: unknown */
+		if ((flags & VFS_RENAME_NOREPLACE)) { ret = -EEXIST; goto out; }
+		/* an exchange swaps any two kinds; a rename keeps the kind */
+		if (!xchg && moving_dir && !S_ISDIR(tst.mode)) { ret = -ENOTDIR; goto out; }
+		if (!xchg && !moving_dir && S_ISDIR(tst.mode)) { ret = -EISDIR; goto out; }
+	}
+
+	vfs_dentry_t *old_parent = vfs_dentry_resolve(old_dir);
+	if (!old_parent || !old_parent->inode) { ret = -ENOENT; goto out; }
+	if (not_dir(old_parent)) { ret = -ENOTDIR; goto out; }
+	old_in = old_parent->inode;   /* the next resolve may reuse a volatile dentry */
+	/* Landlock on the source's side, while old_parent is still its own: the
+	 * name goes from it (an exchange also brings the target in) */
+	process_t *llp = task_current();
+	int ll_on = llp && llp->landlock && old_ok;
+	int llr = ll_on ? ll_check(old_parent, ll_remove_right(mst.mode)) : 0;
+	if (!llr && ll_on && xchg && new_ok) llr = ll_check(old_parent, ll_make_right(tst.mode));
+	int ro = vfs_dentry_readonly(old_parent);
+	vfs_dentry_t *old_mnt = dentry_mnt_root(old_parent);
+	/* two uncached directories both come back in the task's one volatile slot:
+	 * equal pointers then say nothing about the directories being the same */
+	int old_vol = vfs_dentry_is_volatile(old_parent);
+	vfs_dentry_t *new_parent = vfs_dentry_resolve(new_dir);
+	if (!new_parent || !new_parent->inode) { ret = -ENOENT; goto out; }
+	if (not_dir(new_parent)) { ret = -ENOTDIR; goto out; }
+	new_in = new_parent->inode;
+	if (ro || vfs_dentry_readonly(new_parent)) { ret = -EROFS; goto out; }
+	if (old_mnt != dentry_mnt_root(new_parent)) { ret = -EXDEV; goto out; }
+	ret = may_change(old_in);
+	if (!ret) ret = may_change(new_in);
+	if (ret) goto out;
+	int same_dir = !old_vol && old_parent == new_parent;
+	if (ll_on) {   /* the destination's side: the name arrives, a target goes; a move between directories is REFER */
+		ret = llr;
+		if (!ret) ret = ll_check(new_parent, ll_make_right(mst.mode));
+		if (!ret && new_ok) ret = ll_check(new_parent, ll_remove_right(tst.mode));
+		if (!ret && !same_dir) ret = old_vol ? -EXDEV : ll_refer(old_parent, new_parent);
+		if (ret) goto out;
+	}
+	if (same_dir && strcmp(old_name, new_name) == 0) goto out;
+	/* a directory moved under itself would detach a cycle from the tree */
+	size_t ol = strlen(old_path);
+	if (strncmp(old_path, new_path, ol) == 0 && new_path[ol] == '/') { ret = -EINVAL; goto out; }
+	if (moving_dir && !same_dir && dentry_under(new_parent, mst.ino, old_mnt)) { ret = -EINVAL; goto out; }
+	if (xchg) {   /* the target moves too: not under itself either */
+		size_t nl = strlen(new_path);
+		if (strncmp(new_path, old_path, nl) == 0 && old_path[nl] == '/') { ret = -EINVAL; goto out; }
+		if (target_dir && !same_dir && dentry_under(old_parent, tst.ino, old_mnt)) { ret = -EINVAL; goto out; }
+		if (dentry_child_pinned(old_parent, old_name)) { ret = -EBUSY; goto out; }
+	}
+	if (dentry_child_pinned(new_parent, new_name)) { ret = -EBUSY; goto out; }
+	/* Linux vfs_rename: may_delete of the source and of a target that exists */
+	if (old_in->iops && new_in->iops) {
+		ret = delete_denied(old_in, old_name);
+		if (!ret) ret = delete_denied(new_in, new_name);
+		if (ret) goto out;
+	}
+
+	if (!old_in->iops || !old_in->iops->rename) { ret = -ENOSYS; goto out; }
+	if (flags && !old_in->iops->rename2) { ret = -EINVAL; goto out; }
+
+	if (xchg) {
+		vfs_dentry_t *a = names_detach(old_parent, old_name);
+		vfs_dentry_t *b = names_detach(new_parent, new_name);
+		ret = dir_dead(new_in) || dir_dead(old_in) ? -ENOENT
+		    : old_in->iops->rename2(old_in, old_name, new_in, new_name, flags);
+		if (ret) {
+			names_settle(new_parent, new_name, b, 0);
+			names_settle(old_parent, old_name, a, 0);
+			goto out;
+		}
+		rename_exchange_commit(old_vol ? NULL : old_parent, old_name, a, new_parent, new_name, b);
+		rename_exchange_notify(old_path, new_path, moving_dir, target_dir, old_dir, old_name, new_dir, new_name);
+		goto out;
+	}
+
+	/* an overwritten target's inode may be freed inside the rename: its name
+	 * leaves the cache first (names_detach) */
+	vfs_dentry_t *tdetached = names_detach(new_parent, new_name);
+	ret = dir_dead(new_in) ? -ENOENT
+	    : flags ? old_in->iops->rename2(old_in, old_name, new_in, new_name, flags)
+	    : old_in->iops->rename(old_in, old_name, new_in, new_name);
+	if (ret) names_settle(new_parent, new_name, tdetached, 0);
+	else rename_test_pause();
+	if (ret == 0) rename_commit(old_path, new_path, moving_dir, old_dir, old_name, new_dir, new_name,
+	                            old_vol ? NULL : old_parent, new_parent, same_dir, tdetached);
+out:
+	if (dir_locked) mutex_unlock(&rename_dir_lock);
+	put_walked(old_in);
+	if (new_in != old_in) put_walked(new_in);
+	kfree(old_dir); kfree(new_dir);
+	return ret;
+}
+
+int vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || !d->inode) return -1;
+	/* The caller's earlier stat is no promise: another task can have put a file
+	 * under the name since, and a filesystem's readdir reads the inode's private
+	 * data as a directory list (rmdir racing creat: a ramfs page taken for list
+	 * entries, a kernel page fault, found by test_fuzz). */
+	if (!S_ISDIR(d->inode->mode)) return -ENOTDIR;
+	if (d->inode->iops && d->inode->iops->readdir)
+		return d->inode->iops->readdir(d->inode, idx, out);
+	return -1;
+}
+
+int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	if (a->valid & ATTR_MODE)  in->mode = (in->mode & 0xF000) | (a->mode & 07777);
+	if (a->valid & ATTR_UID)   in->uid = a->uid;
+	if (a->valid & ATTR_GID)   in->gid = a->gid;
+	if (a->valid & ATTR_ATIME) { in->atime = a->atime; in->atime_nsec = a->atime_nsec; }
+	if (a->valid & ATTR_MTIME) { in->mtime = a->mtime; in->mtime_nsec = a->mtime_nsec; }
+	if (a->valid & ATTR_CTIME) { in->ctime = a->ctime; in->ctime_nsec = a->ctime_nsec; }
+	if (a->valid & ATTR_XATTR_SET)
+		return vfs_inode_setxattr(in, a->xname, a->xval, a->xlen, a->xflags);
+	if (a->valid & ATTR_XATTR_REMOVE)
+		return vfs_inode_removexattr(in, a->xname);
+	return 0;
+}
+
+/* Linux notify_change and xattr_permission: no mode, owner or xattr change on an
+ * immutable or append-only inode; a time change that stamps ctime (utimes, not
+ * the atime a read leaves) not on an immutable one */
+static int setattr_iflags_denied(const vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	if (!(in->i_flags & (S_IMMUTABLE | S_APPEND))) return 0;
+	if (a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_XATTR_SET | ATTR_XATTR_REMOVE)) return -EPERM;
+	if (IS_IMMUTABLE(in) && (a->valid & (ATTR_ATIME | ATTR_MTIME)) && (a->valid & ATTR_CTIME)) return -EPERM;
+	return 0;
+}
+
+int vfs_inode_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	int dr = setattr_iflags_denied(in, a);
+	if (dr) return dr;
+	if (in->iops && in->iops->setattr) return in->iops->setattr(in, a);
+	return vfs_iattr_apply(in, a);
+}
+
+static void iattr_stamp_ctime(vfs_iattr_t *a)
+{
+	int64_t s, n;
+	reaos_walltime(&s, &n);
+	a->valid |= ATTR_CTIME;
+	a->ctime = s;
+	a->ctime_nsec = (uint32_t)n;
+}
+
+static int current_owns(vfs_inode_t *in)
+{
+	return fs_owner_or_capable(in->uid, in->gid);
+}
+
+/* the owner, or CAP_FOWNER (Linux inode_owner_or_capable) */
+int vfs_chmod_inode(vfs_inode_t *in, mode_t mode)
+{
+	if (!in) return -ENOENT;
+	/* a link's own mode cannot change, however it is reached (lchmod, a
+	 * /proc/self/fd of an O_PATH link): EOPNOTSUPP, as Linux since 6.6
+	 * (LTP chmod09 got EPERM) */
+	if (S_ISLNK(in->mode)) return -EOPNOTSUPP;
+	if (!current_owns(in)) return -EPERM;
+	/* a set-group-ID bit only from a member of the file's group or CAP_FSETID,
+	 * dropped quietly otherwise, as Linux setattr_copy (LTP chmod05: the owner,
+	 * outside the group, kept it on a directory) */
+	if (mode & S_ISGID) {
+		process_t *p = task_current();
+		fs_cred_t c;
+		fs_cred_task(p, &c);
+		if (!fs_in_group(&c, in->gid) && !capable_task(p, CAP_FSETID)) mode &= ~(mode_t)S_ISGID;
+	}
+	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = mode };
+	iattr_stamp_ctime(&a);
+	return vfs_inode_setattr(in, &a);
+}
+
+/* utimensat: naming a time takes ownership; setting "now" only write access */
+int vfs_utimes_inode(vfs_inode_t *in, vfs_iattr_t *a, int explicit_times)
+{
+	/* naming a time (ATTR_TIMES_SET) is no change for an append-only file either */
+	if (explicit_times && (IS_IMMUTABLE(in) || IS_APPEND(in))) return -EPERM;
+	if (!current_owns(in)) {
+		if (explicit_times) return -EPERM;
+		process_t *p = task_current();
+		int wr = vfs_check_perm(in, MAY_WRITE, task_fsuid(p), task_fsgid(p));
+		if (wr) return wr == -EPERM ? wr : -EACCES;
+	}
+	iattr_stamp_ctime(a);
+	return vfs_inode_setattr(in, a);
+}
+
+int vfs_chmod(const char *path, mode_t mode)
+{
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || !d->inode) return -ENOENT;
+	if (vfs_dentry_readonly(d)) return -EROFS;
+	vfs_inode_t *in = d->inode;
+	int r = vfs_chmod_inode(in, mode);
+	if (!r) vfs_notify(path, IN_ATTRIB, S_ISDIR(in->mode));
+	if (!in->cached) vfs_inode_free(in);
+	return r;
+}
+
+/* The mode a chown leaves, as Linux's chown_common and setattr_should_drop_sgid:
+ * a directory keeps its bits (a setgid directory stays one: LTP mkdir02's
+ * directory lost S_ISGID in its setup). Other files lose set-user-ID; and
+ * set-group-ID only when it means one (group execute set), or the caller is
+ * neither in the file's group nor holds CAP_FSETID: without group execute it
+ * marks mandatory locking, which chown leaves (chown02, fchown02). */
+static mode_t chown_kept_mode(const vfs_inode_t *in, const fs_cred_t *c)
+{
+	mode_t m = in->mode & 07777;
+	if (S_ISDIR(in->mode)) return m;
+	m &= ~(mode_t)S_ISUID;
+	if ((m & S_ISGID) && ((m & 0010) ||
+	    (!fs_in_group(c, in->gid) && !capable_task(task_current(), CAP_FSETID))))
+		m &= ~(mode_t)S_ISGID;
+	return m;
+}
+
+/* change owner/group of an inode (uid/gid == (uid_t)-1 leaves it unchanged).
+ * Linux chown_ok/chgrp_ok: CAP_CHOWN may do anything; the owner may only give
+ * the file a group it is in. Set-user/group-ID bits: chown_kept_mode. */
+int vfs_chown_inode(vfs_inode_t *in, uid_t uid, gid_t gid)
+{
+	if (!in) return -ENOENT;
+	fs_cred_t c;
+	fs_cred_task(task_current(), &c);
+	if (!fs_capable(&c, in->uid, in->gid, CAP_CHOWN)) {
+		if (in->uid != c.uid) return -EPERM;
+		if (uid != (uid_t)-1 && uid != in->uid) return -EPERM;
+		if (gid != (gid_t)-1 && gid != in->gid && !fs_in_group(&c, gid)) return -EPERM;
+	}
+	vfs_iattr_t a = { .valid = ATTR_MODE, .uid = uid, .gid = gid };
+	a.mode = chown_kept_mode(in, &c);
+	if (uid != (uid_t)-1) a.valid |= ATTR_UID;
+	if (gid != (gid_t)-1) a.valid |= ATTR_GID;
+	iattr_stamp_ctime(&a);
+	return vfs_inode_setattr(in, &a);
+}
+
+int vfs_chown(const char *path, uid_t uid, gid_t gid)
+{
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || !d->inode) return -ENOENT;
+	if (vfs_dentry_readonly(d)) return -EROFS;
+	vfs_inode_t *in = d->inode;
+	int r = vfs_chown_inode(in, uid, gid);
+	if (!r) vfs_notify(path, IN_ATTRIB, S_ISDIR(in->mode));
+	if (!in->cached) vfs_inode_free(in);
+	return r;
+}
+
+/* resolve the final path component WITHOUT following a terminal symlink and
+ * return its inode, so chmod/chown can act on the link itself. The inode is the
+ * cached dentry's, the one every later walk checks: a private copy from lookup
+ * would take the change while the walk kept the old mode and owner. Only below
+ * a directory that caches nothing is it a fresh copy, freed by the caller. */
+vfs_inode_t *vfs_lresolve(const char *path, int *ro)
+{
+	int len = (int)strlen(path);
+	const char *slash = path + (len > 0 ? len - 1 : 0);
+	while (slash > path && *slash != '/') slash--;
+	const char *last = slash + 1;
+	if (!*last || !strcmp(last, ".") || !strcmp(last, "..")) {   /* a directory: nothing to not follow */
+		vfs_dentry_t *d = vfs_dentry_resolve(path);
+		if (d) *ro = vfs_dentry_readonly(d);
+		return d ? d->inode : NULL;
+	}
+	const char *fname;
+	char *parent_path = vfs_parent_alloc(path, &fname);
+	if (!parent_path) return NULL;
+	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
+	kfree(parent_path);
+	if (not_dir(parent)) { walk_fail(ENOTDIR); return NULL; }
+	if (!parent || !parent->inode || !parent->inode->iops || !parent->inode->iops->lookup ||
+	    !vfs_may_search(parent->inode))
+		return NULL;
+	*ro = vfs_dentry_readonly(parent);
+	vfs_inode_t *pin = parent->inode;   /* the next resolve may reuse a volatile dentry */
+	if (!vfs_dentry_is_volatile(parent)) {
+		vfs_dentry_t *c = vfs_dentry_child(parent, fname);
+		if (c) return c->inode;
+	}
+	return pin->iops->lookup(pin, fname);
+}
+
+int vfs_lchown(const char *path, uid_t uid, gid_t gid)
+{
+	int ro = 0;
+	vfs_inode_t *in = vfs_lresolve(path, &ro);
+	if (!in) return -ENOENT;
+	/* EROFS before EPERM, as Linux. A name that is not a link is walked through
+	 * a mount on it: lchown of a read-only mount's mount point is that
+	 * filesystem's root, read-only (LTP lchown02 got EPERM from the parent's) */
+	if (ro || (vfs_parent_mnt_flags(path) & MS_RDONLY) ||
+	    (!S_ISLNK(in->mode) && (vfs_path_mnt_flags(path) & MS_RDONLY))) {
+		if (!in->cached) vfs_inode_free(in);
+		return -EROFS;
+	}
+	int rc = vfs_chown_inode(in, uid, gid);
+	if (!in->cached) vfs_inode_free(in);
+	return rc;
+}
+
+int vfs_lutimes(const char *path, vfs_iattr_t *a, int explicit_times)
+{
+	int ro = 0;
+	vfs_inode_t *in = vfs_lresolve(path, &ro);
+	if (ro) return -EROFS;
+	if (!in) return -ENOENT;
+	int rc = vfs_utimes_inode(in, a, explicit_times);
+	if (!in->cached) vfs_inode_free(in);
+	return rc;
+}
+
+int vfs_lchmod(const char *path, mode_t mode)
+{
+	int ro = 0;
+	vfs_inode_t *in = vfs_lresolve(path, &ro);
+	if (ro) return -EROFS;
+	if (!in) return -ENOENT;
+	int r = S_ISLNK(in->mode) ? -95 : vfs_chmod_inode(in, mode);   /* EOPNOTSUPP: a link has no mode */
+	if (!in->cached) vfs_inode_free(in);
+	return r;
+}
+
+/* oldpath's own inode, a final symlink not followed, and the root of its mount:
+ * what link(2) without AT_SYMLINK_FOLLOW names. *put: the inode is a lookup's
+ * uncached copy, for the caller to free. */
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, vfs_dentry_t *old_dir, const char *newpath);
+
+/* linkat(fd, "", ..., AT_EMPTY_PATH) of an O_TMPFILE file: the file itself */
+int vfs_link_file(vfs_file_t *f, const char *newpath)
+{
+	if (!f || !f->inode) return -EBADF;
+	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
+	if (!f->inode->linkable) return -ENOENT;
+	return vfs_link_inode(f->inode, NULL, NULL, newpath);   /* no directory it comes from */
+}
+
+static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt, vfs_dentry_t **dir, int *put)
+{
+	*put = 0;
+	const char *fname;
+	char *parent_path = vfs_parent_alloc(oldpath, &fname);
+	if (!parent_path) return NULL;
+	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
+	kfree(parent_path);
+	if (!parent || !parent->inode || not_dir(parent) || !parent->inode->iops ||
+	    !parent->inode->iops->lookup || !vfs_may_search(parent->inode))
+		return NULL;
+	vfs_inode_t *pin = parent->inode;
+	vfs_dentry_t *c = vfs_dentry_is_volatile(parent) ? NULL : vfs_dentry_child(parent, fname);
+	if (c && c->inode && !S_ISLNK(c->inode->mode)) return NULL;   /* not a link: the usual path */
+	*mnt = dentry_mnt_root(parent);
+	*dir = parent;
+	if (c) return c->inode;
+	vfs_inode_t *in = pin->iops->lookup(pin, fname);
+	if (in && !S_ISLNK(in->mode)) { if (!in->cached) vfs_inode_free(in); return NULL; }
+	if (in && !in->cached) *put = 1;
+	return in;
+}
+
+/* follow: AT_SYMLINK_FOLLOW, a final symlink's target gets the new name. Without
+ * it the symlink itself does, as Linux (cp -al keeps a tree's links that way;
+ * REaOS said EINVAL, 11-30). */
+int vfs_link(const char *oldpath, const char *newpath, int follow)
+{
+	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
+	vfs_inode_t *old_in = NULL;
+	vfs_dentry_t *old_mnt = NULL, *old_dir = NULL;
+	int put = 0;
+	if (!follow) old_in = link_source_nofollow(oldpath, &old_mnt, &old_dir, &put);
+	if (!old_in) {
+		vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
+		if (!od || !od->inode) return -ENOENT;
+		if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
+		old_in = od->inode;   /* the next resolve may reuse a volatile dentry */
+		old_mnt = dentry_mnt_root(od);
+		old_dir = vfs_dentry_is_volatile(od) ? NULL : od->parent;
+	}
+	/* Landlock compares the two directories: one the next resolve may reuse
+	 * (an uncached /proc one) cannot be compared, and the link is refused */
+	if (old_dir && vfs_dentry_is_volatile(old_dir)) old_dir = NULL;
+	if (!old_dir && task_current() && task_current()->landlock) {
+		if (put) vfs_inode_free(old_in);
+		return -EXDEV;
+	}
+	int r = vfs_link_inode(old_in, old_mnt, old_dir, newpath);
+	if (put) vfs_inode_free(old_in);
+	return r;
+}
+
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, vfs_dentry_t *old_dir, const char *newpath)
+{
+	if (old_in->nlink == 0 && old_in->deferred_unlink && !old_in->linkable) return -ENOENT;
+	if (old_in->iops == &snapshot_iops) return -EXDEV;   /* a copy, not the file */
+
+	const char *new_name;
+	char *new_dir = vfs_parent_alloc(newpath, &new_name);
+	if (!new_dir) return -ENOMEM;
+
+	vfs_dentry_t *nd = vfs_dentry_resolve(new_dir);
+	kfree(new_dir);
+	if (!nd || !nd->inode) return -ENOENT;
+	if (not_dir(nd)) return -ENOTDIR;
+	if (!nd->inode->iops || !nd->inode->iops->link) return -1;
+	if (vfs_dentry_readonly(nd)) return -EROFS;
+	int pr = may_change(nd->inode);
+	if (!pr) pr = ll_check(nd, ll_make_right(old_in->mode));
+	if (!pr && old_dir) pr = ll_refer(old_dir, nd);   /* the same directory needs no REFER */
+	if (pr) return pr;
+	/* The new name's mount would decide the flags for the old inode: a link out
+	 * of a read-only tree would turn it writable. An O_TMPFILE file has no mount
+	 * of its own name to compare (it came through /proc/self/fd): the same
+	 * filesystem is the rule for it. */
+	if (old_in->linkable) {
+		if (!old_in->i_sb || old_in->i_sb != nd->inode->i_sb) return -EXDEV;
+	} else if (old_mnt != dentry_mnt_root(nd)) return -EXDEV;
+
+	if (dir_dead(nd->inode)) return -ENOENT;
+	/* Linux vfs_link: no new name for an immutable or append-only file (a name
+	 * already there is EEXIST first, as filename_create finds it) */
+	if (IS_IMMUTABLE(old_in) || IS_APPEND(old_in)) {
+		vfs_inode_t *ex = nd->inode->iops->lookup ? nd->inode->iops->lookup(nd->inode, new_name) : NULL;
+		if (ex && !ex->cached) vfs_inode_free(ex);
+		return ex ? -EEXIST : -EPERM;
+	}
+	return nd->inode->iops->link(nd->inode, new_name, old_in);
+}
+
+/* ── init ────────────────────────────────────────────────── */
+
+
+void vfs_init(void)
+{
+	{
+		char buf[16];
+		if (cmdline_get("vfs_dentry_max", buf, sizeof(buf))) {
+			int v = 0;
+			for (const char *s = buf; *s >= '0' && *s <= '9'; s++)
+				v = v * 10 + (*s - '0');
+			if (v > 0) dentry_max_val = v;
+		}
+	}
+	ramfs_register();
+#if IS_ENABLED(CONFIG_FS_TMPFS)
+	tmpfs_register();
+#endif
+#if IS_ENABLED(CONFIG_FS_OVERLAY)
+	overlay_register();
+#endif
+	procfs_register();
+	devfs_register();
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	ext2_register();
+#endif
+#if IS_ENABLED(CONFIG_FS_FAT)
+	fat_register();
+	exfat_register();
+#endif
+	ntfs_register();
+#if IS_ENABLED(CONFIG_FS_ISO9660)
+	iso9660_register();
+#endif
+	sysfs_register();
+	mqueue_fs_register();
+	hugetlbfs_register();
+	cgroup_register();
+	kprintf(KERN_INFO "vfs: initialized\n");
+}

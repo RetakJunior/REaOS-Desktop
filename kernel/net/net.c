@@ -1,0 +1,867 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/board.h>
+#include <kernel/net/net.h>
+#include <kernel/net/netconsole.h>
+#include <kernel/net/arp.h>
+#include <kernel/net/socket.h>
+#include <kernel/net/eth.h>
+#include <kernel/net/ipv6.h>
+#include <kernel/net/ndp.h>
+#include <kernel/net/route.h>
+#include <kernel/errno.h>
+#include <kernel/lib/string.h>
+#include <kernel/mm/heap.h>
+#include <kernel/kprintf.h>
+#include <kernel/proc.h>
+#include <kernel/sync.h>
+#include <kernel/user_namespace.h>
+#include <kernel/nsproxy.h>
+#include <kernel/cgroup.h>
+#include <kernel/time.h>
+#include <kernel/sleep.h>
+#include <kernel/rootfs.h>
+#include <kernel/cmdline.h>
+#include <kernel/cmdline.h>
+#include <kernel/vfs.h>
+
+/* ── SKB allocator (heap-based, no fixed pool) ───────────── */
+
+skb_t *skb_alloc(void)
+{
+    skb_t *s = kmalloc(sizeof(*s));
+    if (!s) return NULL;
+    int64_t ns;
+    s->data = s->buf + SKB_HEADROOM;
+    s->len  = 0;
+    s->looped = 0;
+    s->ip6_info = 0;
+    clock_real_now(&s->tstamp_sec, &ns);
+    s->tstamp_nsec = (int32_t)ns;
+    s->next = NULL;
+    s->scm_nfiles = 0;
+    s->ext = NULL;
+    s->ext_len = 0;
+    s->cg = NULL;
+    s->cred_pid = 0;
+    s->cred_uid = s->cred_gid = 0;
+    s->cred_tick = 0;
+    s->nl_portid = s->nl_group = 0;
+    s->unix_src_len = 0;
+    return s;
+}
+
+skb_t *skb_alloc_big(uint32_t cap)
+{
+    skb_t *s = skb_alloc();
+    if (!s) return NULL;
+    if (cap <= SKB_DATA_MAX) return s;
+    uint32_t total = SKB_HEADROOM + cap;
+    s->ext = kmalloc(total);
+    if (!s->ext) { kfree(s); return NULL; }
+    s->ext_len = total;
+    s->data = s->ext + SKB_HEADROOM;   /* same headroom semantics as buf[] */
+    return s;
+}
+
+/* Files passed with SCM_RIGHTS ride in the skb until recvmsg takes them. An skb
+ * that goes any other way (its socket closed unread, read() took only the
+ * bytes) closes them, as Linux's unix_destruct_scm does. Closing one can free a
+ * socket whose queue holds more passed files, so they go through one list
+ * drained in a loop, not by recursion: sockets nested in each other's queues
+ * thousands deep would otherwise overflow the kernel stack. Whoever finds the
+ * list being drained leaves its skb there for the drainer. */
+static spinlock_t scm_lock = SPINLOCK_INIT;
+static skb_t     *scm_pending;
+static int        scm_draining;
+
+static void skb_release(skb_t *skb)
+{
+    cgroup_file_release(skb->cg, SKB_TRUESIZE(skb));
+    if (skb->ext) kfree(skb->ext);
+    kfree(skb);
+}
+
+static void skb_free_scm(skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&scm_lock);
+    skb->next = scm_pending;
+    scm_pending = skb;
+    if (scm_draining) { spin_unlock_irq(&scm_lock, f); return; }
+    scm_draining = 1;
+    while ((skb = scm_pending) != NULL) {
+        scm_pending = skb->next;
+        spin_unlock_irq(&scm_lock, f);
+        unix_inflight_del(skb->scm_files, skb->scm_nfiles);
+        for (int i = 0; i < skb->scm_nfiles; i++) vfs_file_put((vfs_file_t *)skb->scm_files[i]);
+        skb->scm_nfiles = 0;
+        skb_release(skb);
+        f = spin_lock_irq(&scm_lock);
+    }
+    scm_draining = 0;
+    spin_unlock_irq(&scm_lock, f);
+}
+
+void skb_free(skb_t *skb)
+{
+    if (!skb) return;
+    if (skb->scm_nfiles) skb_free_scm(skb);
+    else skb_release(skb);
+}
+
+/* ── netdev registry (dynamic) ───────────────────────────── */
+
+#define NETDEV_INIT_CAP 4
+static netdev_t **devs;
+static int        ndevs;
+static int        devs_cap;
+static spinlock_t devs_lock = SPINLOCK_INIT;   /* writers of devs[]; readers walk it bare */
+
+static int lo_tx(netdev_t *dev, skb_t *skb);   /* defined below */
+
+/* ── network namespaces ──────────────────────────────────── */
+
+unix_bind_t init_unix_reg[UNIX_REG_FIRST];   /* init_net_ns's first table, never freed */
+net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xEFFFFFF9UL,   /* NET_NS_INIT_INO (Linux 6.18) */
+                                .unix_reg = init_unix_reg, .unix_reg_cap = UNIX_REG_FIRST,
+                                .ip6_cnf_all = IP6_CNF_INIT, .ip6_cnf_default = IP6_CNF_INIT };
+static spinlock_t netns_lock = SPINLOCK_INIT;
+
+net_namespace_t *current_net_ns(void)
+{
+    process_t *p = task_current();
+    return (p && p->net_ns) ? p->net_ns : &init_net_ns;
+}
+
+net_namespace_t *net_ns_get(net_namespace_t *ns)
+{
+    if (!ns) ns = &init_net_ns;
+    if (ns != &init_net_ns) {
+        uint64_t f = spin_lock_irq(&netns_lock);
+        ns->refcount++;
+        spin_unlock_irq(&netns_lock, f);
+    }
+    return ns;
+}
+
+static void netdev_unregister(netdev_t *dev)
+{
+    uint64_t f = spin_lock_irq(&devs_lock);
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i] == dev) {
+            for (int j = i; j < ndevs - 1; j++) devs[j] = devs[j + 1];
+            ndevs--;
+            break;
+        }
+    spin_unlock_irq(&devs_lock, f);
+}
+
+/* A dead namespace waits here for net_poll: its loopback is embedded in it, and
+ * the poller may be inside that device, or on a dropped socket's way through this
+ * very put. */
+static net_namespace_t *ns_dying;
+
+void net_rx_wake(void);
+
+void net_ns_put(net_namespace_t *ns)
+{
+    if (!ns || ns == &init_net_ns) return;
+    uint64_t f = spin_lock_irq(&netns_lock);
+    int last = (--ns->refcount == 0);
+    spin_unlock_irq(&netns_lock, f);
+    if (last) {
+        netdev_unregister(&ns->lo);   /* its private loopback */
+        arp_forget_dev(&ns->lo);
+        f = spin_lock_irq(&netns_lock);
+        ns->dying_next = ns_dying;
+        ns_dying = ns;
+        spin_unlock_irq(&netns_lock, f);
+        net_rx_wake();
+    }
+}
+
+/* net_poll only: the one walker that holds device pointers across calls */
+static void net_ns_reap(void)
+{
+    uint64_t f = spin_lock_irq(&netns_lock);
+    net_namespace_t *ns = ns_dying;
+    ns_dying = NULL;
+    spin_unlock_irq(&netns_lock, f);
+    while (ns) {
+        net_namespace_t *next = ns->dying_next;
+        skb_t *skb;
+        while ((skb = netdev_rx_dequeue(&ns->lo)) != NULL) skb_free(skb);
+        if (ns->owner) user_ns_put(ns->owner);
+        ipv6_conf_free(&ns->lo);
+        route6_free(ns);
+        kfree(ns->unix_reg);
+        kfree(ns);
+        ns = next;
+    }
+}
+
+net_namespace_t *net_ns_create(void)
+{
+    net_namespace_t *ns = kmalloc(sizeof(*ns));
+    if (!ns) return NULL;
+    memset(ns, 0, sizeof(*ns));
+    ns->unix_reg = kmalloc(UNIX_REG_FIRST * sizeof(unix_bind_t));
+    if (!ns->unix_reg) { kfree(ns); return NULL; }
+    memset(ns->unix_reg, 0, UNIX_REG_FIRST * sizeof(unix_bind_t));
+    ns->unix_reg_cap = UNIX_REG_FIRST;
+    ns->refcount = 1;
+    ns->inum     = ns_inum_alloc();
+    ns->owner = user_ns_get(current_user_ns());   /* unshare(USER|NET): the new user ns */
+    /* IPv4's all/default settings are inherited from the first namespace, as
+     * Linux does with net.core.devconf_inherit_init_net at 0 (LTP clone09) */
+    ns->conf_all_tag     = init_net_ns.conf_all_tag;
+    ns->conf_default_tag = init_net_ns.conf_default_tag;
+    ns->lo.conf_tag      = ns->conf_default_tag;
+    ns->ip6_cnf_all      = init_net_ns.ip6_cnf_all;   /* and IPv6's, the same way */
+    ns->ip6_cnf_default  = init_net_ns.ip6_cnf_default;
+    /* down and without an address, as Linux's: root (bwrap, systemd, ip) adds
+     * 127.0.0.1/8 and sets it up, or just sets it up (net_set_admin_up) */
+    memcpy(ns->lo.name, "lo", 3);
+    ns->lo.admin_down = 1;
+    ns->lo.tx      = lo_tx;
+    ns->lo.rx_lock = (spinlock_t)SPINLOCK_INIT;
+    ns->lo.net_ns  = ns;
+    net_register(&ns->lo);
+    return ns;
+}
+
+void net_register(netdev_t *dev)
+{
+    /* every device but loopback gets an EUI-64 link-local (fe80::); a real NIC
+     * also picks up a global address later via SLAAC. Loopback has ::1 alone,
+     * as Linux's: a hidden link-local on it was a source for ::1 with lo down */
+    if (!netdev_is_loopback(dev) && !in6_is_ll(&dev->ip6_ll))
+        ipv6_linklocal_from_mac(dev->mac, &dev->ip6_ll);
+
+    uint64_t df = spin_lock_irq(&devs_lock);
+    if (ndevs >= devs_cap) {
+        int nc = devs_cap ? devs_cap * 2 : NETDEV_INIT_CAP;
+        netdev_t **nb = kmalloc((size_t)nc * sizeof(netdev_t *));
+        if (!nb) { spin_unlock_irq(&devs_lock, df); return; }
+        /* the old array is not freed: a reader may be walking it */
+        if (devs) memcpy(nb, devs, (size_t)ndevs * sizeof(netdev_t *));
+        devs = nb; devs_cap = nc;
+    }
+    if (!dev->net_ns) dev->net_ns = current_net_ns();
+    if (dev != &dev->net_ns->lo) dev->conf_tag = dev->net_ns->conf_default_tag;   /* a new device: its namespace's default */
+    dev->ip6_cnf = dev->net_ns->ip6_cnf_default;
+    if (dev == &dev->net_ns->lo) dev->ip6_cnf.use_tempaddr = -1;   /* as Linux's loopback */
+    if (dev->ip6_cnf.disable_ipv6) {       /* born with IPv6 off: no address of it */
+        memset(&dev->ip6_ll, 0, sizeof(dev->ip6_ll));
+        if (dev == &dev->net_ns->lo) memset(&dev->ip6, 0, sizeof(dev->ip6));
+    }
+    devs[ndevs++] = dev;
+    spin_unlock_irq(&devs_lock, df);
+    route4_sync_dev(dev);   /* a driver's static address is routed at once */
+    netconsole_attach(dev);
+    kprintf(KERN_INFO "net: registered %s ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+        dev->name,
+        (dev->ip >> 24) & 0xff, (dev->ip >> 16) & 0xff,
+        (dev->ip >>  8) & 0xff,  dev->ip & 0xff,
+        dev->mac[0], dev->mac[1], dev->mac[2],
+        dev->mac[3], dev->mac[4], dev->mac[5]);
+}
+
+netdev_t *net_dev_in(net_namespace_t *ns, int idx)
+{
+    int k = 0;
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && k++ == idx) return devs[i];
+    return NULL;
+}
+
+netdev_t *net_dev(int idx) { return net_dev_in(current_net_ns(), idx); }
+
+int net_ifindex(const netdev_t *dev)
+{
+    netdev_t *d;
+    for (int i = 0; (d = net_dev_in(dev->net_ns, i)); i++)
+        if (d == dev) return i + 1;
+    return 0;
+}
+
+/* the device of namespace ns that has address ip: a router's own addresses on
+ * its other links are its, not to be forwarded */
+netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip)
+{
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && devs[i]->ip == ip) return devs[i];
+    return NULL;
+}
+
+netdev_t *net_dev_by_ip(uint32_t ip)
+{
+    net_namespace_t *ns = current_net_ns();
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && devs[i]->ip == ip) return devs[i];
+    return NULL;
+}
+
+/* ── RX queue ────────────────────────────────────────────── */
+
+void netdev_rx_drop(netdev_t *dev)
+{
+    atomic_fetch_add64(&dev->rx_dropped, 1);
+}
+
+void netdev_count_tx(netdev_t *dev, uint32_t len)
+{
+    atomic_fetch_add64(&dev->tx_packets, 1);
+    atomic_fetch_add64(&dev->tx_bytes, len);
+}
+
+int netdev_tx(netdev_t *dev, skb_t *skb)
+{
+    if (dev->admin_down) {                /* root took it down: nothing leaves */
+        skb_free(skb);
+        atomic_fetch_add64(&dev->tx_dropped, 1);
+        return -ENETDOWN;
+    }
+    uint32_t len = skb->len;              /* dev->tx frees the skb */
+    if (packet_socks) sock_packet_deliver_out(dev, skb->data, (uint16_t)skb->len);   /* tcpdump's outgoing */
+    int rc = dev->tx(dev, skb);
+    if (rc < 0) atomic_fetch_add64(&dev->tx_dropped, 1);
+    else        netdev_count_tx(dev, len);
+    return rc;
+}
+
+/* A frame to one of our own addresses: it turns round here without a driver.
+ * The taps see it leave (PACKET_OUTGOING) as netdev_tx would show them, then
+ * arrive. */
+void netdev_loop(netdev_t *dev, skb_t *skb)
+{
+    if (packet_socks) sock_packet_deliver_out(dev, skb->data, (uint16_t)skb->len);
+    skb->looped = 1;
+    netdev_rx_enqueue(dev, skb);
+}
+
+void netdev_rx_enqueue(netdev_t *dev, skb_t *skb)
+{
+    atomic_fetch_add64(&dev->rx_packets, 1);
+    atomic_fetch_add64(&dev->rx_bytes, skb->len);
+    skb->next = NULL;
+    uint64_t f = spin_lock_irq(&dev->rx_lock);
+    if (dev->rx_tail) dev->rx_tail->next = skb;
+    else              dev->rx_head = skb;
+    dev->rx_tail = skb;
+    spin_unlock_irq(&dev->rx_lock, f);
+    /* a loopback frame of a send that drains after itself: no RX thread hop.
+     * Through the thread a 1-byte TCP round trip was 4 switches, 28 us under
+     * KVM against Linux's 13 us bare; Linux runs it in the
+     * sender's softirq. */
+    process_t *p = skb->looped ? task_current() : NULL;
+    if (p && p->net_lo_inline) { p->net_lo_pending = 1; return; }
+    net_rx_wake();   /* event-driven: process now (TCP state machine is lock-serialised) */
+}
+
+static void net_poll_run(int hw);
+static volatile int net_poll_busy;   /* defined with net_poll_run below */
+
+void net_lo_drain(void)
+{
+    process_t *p = task_current();
+    if (!p || !p->net_lo_pending) return;
+    /* what the drain itself sends back (the peer's ACK) is drained here too */
+    uint8_t was = p->net_lo_inline;
+    p->net_lo_inline = 1;
+    /* The send returns with its frames received, as Linux runs them in the
+     * sender's softirq. When another runner held the queues (the RX thread on
+     * another CPU), net_poll_run returned at once and the send returned with its
+     * data still queued: the peer's ACK could come first, and an edge-triggered
+     * epoll saw EPOLLOUT alone where Linux shows EPOLLIN|EPOLLOUT (test_epolletsock
+     * failed 27 of 200 on Casper). Wait for that runner, then run again, until
+     * the queues are empty; bounded, so a runner that sleeps cannot hold the
+     * send (the RX thread takes what is left). */
+    uint64_t give_up = mono_ns() + 20000000ULL;   /* 20 ms */
+    for (;;) {
+        p->net_lo_pending = 0;
+        net_poll_run(0);
+        int queued = 0;
+        for (int i = 0; i < ndevs && !queued; i++)   /* a turned-round frame: a NIC's own traffic is the thread's */
+            if (devs[i]->rx_head && devs[i]->rx_head->looped && !devs[i]->rx_claimed) queued = 1;
+        if (!p->net_lo_pending && !queued && !net_poll_busy) break;
+        if (mono_ns() > give_up) break;
+        if (net_poll_busy) cond_resched();   /* the other runner is at it */
+    }
+    p->net_lo_inline = was;
+    /* a drain running on another CPU may have finished its queues before ours
+     * went in; then net_poll returned at its busy guard: the thread takes it */
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->rx_head) { net_rx_wake(); break; }
+}
+
+skb_t *netdev_rx_dequeue(netdev_t *dev)
+{
+    uint64_t f = spin_lock_irq(&dev->rx_lock);
+    skb_t *s = dev->rx_head;
+    if (s) {
+        dev->rx_head = s->next;
+        if (!dev->rx_head) dev->rx_tail = NULL;
+        s->next = NULL;
+    }
+    spin_unlock_irq(&dev->rx_lock, f);
+    return s;
+}
+
+/* ── poll ────────────────────────────────────────────────── */
+
+/* Single-runner guard: net_poll is called from the RX thread, the idle loop,
+ * and a few syscall retry loops. Letting two CPUs run the receive path at once
+ * races on per-socket TCP state (snd_una/rcv_nxt/queues). Serialise it — a
+ * second caller returns immediately and the running drain, which loops until
+ * the queues are empty, picks up whatever it enqueued. */
+static spinlock_t net_poll_lock = SPINLOCK_INIT;
+static volatile int net_poll_busy;
+
+/* hw: also the devices' own poll hooks and the dead-namespace reaper. A send's
+ * loopback drain only wants the queues: a real NIC's poll costs more than the
+ * round trip it serves (measured on bare metal). */
+static void net_poll_run(int hw)
+{
+    uint64_t f = spin_lock_irq(&net_poll_lock);
+    if (net_poll_busy) { spin_unlock_irq(&net_poll_lock, f); return; }
+    net_poll_busy = 1;
+    spin_unlock_irq(&net_poll_lock, f);
+
+    for (int i = 0; i < ndevs; i++) {
+        netdev_t *dev = devs[i];
+        if (hw && dev->poll) dev->poll(dev);
+
+        if (dev->rx_claimed) continue;
+        skb_t *skb;
+        while ((skb = netdev_rx_dequeue(dev)) != NULL) {
+            if (dev->admin_down) { skb_free(skb); continue; }   /* nothing arrives either */
+            eth_rx(dev, skb);
+        }
+    }
+    if (hw) net_ns_reap();
+
+    f = spin_lock_irq(&net_poll_lock);
+    net_poll_busy = 0;
+    spin_unlock_irq(&net_poll_lock, f);
+}
+
+void net_poll(void) { net_poll_run(1); }
+
+/* ── event-driven RX softirq thread ──────────────────────────
+ * RX runs in a dedicated kernel thread woken the instant a packet is enqueued,
+ * instead of waiting for the idle loop's 100Hz net_poll — this is what lifts
+ * loopback/LAN throughput. Safe now that the TCP state machine is serialised by
+ * tcp_lock: the thread's tcp_rx can't clobber a concurrent close()/send(). */
+static process_t *net_rx_task;
+static volatile int net_rx_pending;
+static spinlock_t  net_rx_lock = SPINLOCK_INIT;
+
+void net_rx_wake(void)
+{
+    uint64_t f = spin_lock_irq(&net_rx_lock);
+    net_rx_pending = 1;
+    process_t *t = net_rx_task;
+    spin_unlock_irq(&net_rx_lock, f);
+    if (t) task_wake(t);
+}
+
+static void net_link_thread(void);   /* carrier hotplug watcher, defined below */
+
+static void net_rx_thread(void)
+{
+    net_rx_task = task_current();
+    for (;;) {
+        net_poll();
+        uint64_t f = spin_lock_irq(&net_rx_lock);
+        if (net_rx_pending) { net_rx_pending = 0; spin_unlock_irq(&net_rx_lock, f); continue; }
+        spin_unlock_irq(&net_rx_lock, f);
+        /* Poll again in ~10ms even without an RX interrupt. virtio-net and the
+         * Pi's genet are poll-driven, and once the scheduler takes over the boot
+         * CPU stops running the net_poll idle loop — so userspace sitting at a
+         * shell prompt would never drain the RX ring and it fills with the
+         * network's background broadcast traffic, stalling RX. A timed wake keeps
+         * the ring drained; net_rx_wake still wakes us early when wired. */
+        task_sleep_until(kernel_ticks + TIMER_HZ / 100);
+        continue;
+    }
+}
+
+/* ── checksum ────────────────────────────────────────────── */
+
+/* The one's-complement sum of RFC 1071 over data, added to sum (not folded).
+ * Words are read as they lie in memory, so the sum is in memory order on any
+ * CPU. A last odd byte is the first byte of a word whose second byte is zero:
+ * it is copied into a zeroed word, not added as a number, which put it in the
+ * low half on a big-endian CPU (MIPS: every odd-length TCP segment and UDP
+ * datagram left with a wrong checksum, and the peer dropped it). */
+uint32_t inet_csum_add(uint32_t sum, const void *data, size_t len)
+{
+    const uint16_t *p = (const uint16_t *)data;
+    while (len > 1) { sum += *p++; len -= 2; }
+    if (len) {
+        uint16_t last = 0;
+        memcpy(&last, p, 1);
+        sum += last;
+    }
+    return sum;
+}
+
+uint16_t inet_csum_fold(uint32_t sum)
+{
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+uint16_t inet_cksum(const void *data, size_t len)
+{
+    return inet_csum_fold(inet_csum_add(0, data, len));
+}
+
+uint16_t inet_cksum_buf(uint16_t seed, const void *data, size_t len)
+{
+    return inet_csum_fold(inet_csum_add((uint16_t)~seed, data, len));
+}
+
+/* ── loopback device ─────────────────────────────────────── */
+
+/* The loopback netdev "lo" (127.0.0.1) is always present, with no hardware
+ * behind it: ip_tx already redirects frames addressed to 127/8 (or our own IP)
+ * back into the receive path, so lo's tx just enqueues. Having lo guarantees
+ * there is always at least one device — a socket never ends up with a NULL
+ * dev — and lets 127.0.0.1 work even with no NIC. */
+/* Test-only packet loss injector: with `netdrop=N` on the cmdline, drop 1 in N
+ * loopback frames so retransmit / reassembly / SACK can be exercised in QEMU,
+ * which otherwise never loses or reorders. Zero (default) = off. */
+int net_drop_n = 0;
+
+int net_drop_hit(void)
+{
+    static uint32_t c;
+    return net_drop_n && ++c % (uint32_t)net_drop_n == 0;
+}
+
+static int lo_tx(netdev_t *dev, skb_t *skb)
+{
+    if (net_drop_hit()) { skb_free(skb); return 0; }  /* "lost" */
+    skb->looped = 1;
+    netdev_rx_enqueue(dev, skb);
+    return 0;
+}
+
+/* Default device for a new socket, before it has a destination: a usable NIC
+ * with an address if one exists, else loopback. Sending re-routes per packet
+ * (net_route_dev); this only gives the socket a device to start from. */
+netdev_t *net_default_dev(void)
+{
+    net_namespace_t *ns = current_net_ns();
+    for (int i = 0; i < ndevs; i++) {
+        netdev_t *d = devs[i];
+        if (d->net_ns == ns && !netdev_is_loopback(d) && d->ip && netdev_usable(d))
+            return d;
+    }
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && !netdev_is_loopback(devs[i])) return devs[i];
+    return &ns->lo;   /* a namespace always has its own loopback */
+}
+
+/* Egress device for a destination: the routing table's choice (route.c).
+ * 127/8 goes out the loopback device so the source address is 127.0.0.1 too.
+ * No route gives the loopback device, which callers read as "unreachable". */
+netdev_t *net_route_dev(uint32_t dst_ip, netdev_t *oif)
+{
+    uint32_t nh;
+    netdev_t *d = route4_lookup(current_net_ns(), dst_ip, oif, &nh);
+    return d ? d : &current_net_ns()->lo;
+}
+
+/* IPv6 has no table yet: the bound device, else the default one */
+netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif)
+{
+    if (in6_eq(dst, &in6addr_loopback)) return &current_net_ns()->lo;   /* ipv6_reachable decides */
+    if (oif) return oif;
+    /* an address of ours: the device holding it loops it back (one root
+     * added to lo, or to a device that is not the default one) */
+    netdev_t *own = ipv6_addr_dev(current_net_ns(), dst);
+    if (own) return own;
+    netdev_t *d = route6_lookup(current_net_ns(), dst, NULL, NULL);
+    return d ? d : net_default_dev();   /* none: ipv6_reachable says so */
+}
+
+/* `ip link set dev X up|down` (SIOCSIFFLAGS, RTM_NEWLINK). Down: every route
+ * through the device goes and its traffic stops both ways. Up: its connected
+ * route and DHCP default come back (route4_sync_dev); root's own routes do
+ * not, as on Linux. A device with a carrier watcher is marked carrier-less so
+ * the watcher looks again and renews the lease: the cable may have moved.
+ * Loopback cannot be taken down: half the system talks to itself through it. */
+void ipv6_autoconf_forget(netdev_t *d, const char *why)
+{
+    if (d == &d->net_ns->lo) return;
+    int had = !in6_is_unspec(&d->ip6) || d->ip6_has_router;
+    memset(&d->ip6, 0, sizeof(d->ip6));
+    d->ip6_has_router = 0;
+    d->ip6_valid_until = d->ip6_router_until = 0;
+    if (had) kprintf(KERN_INFO "net: %s ipv6 autoconfiguration dropped (%s)\n", d->name, why);
+}
+
+void ipv6_autoconf_expire(netdev_t *d)
+{
+    ipv6_addr_expire(d);
+    if (d->ip6_valid_until && kernel_ticks >= d->ip6_valid_until) {
+        memset(&d->ip6, 0, sizeof(d->ip6));
+        d->ip6_valid_until = 0;
+        kprintf(KERN_INFO "net: %s ipv6 address lifetime ended\n", d->name);
+    }
+    if (d->ip6_router_until && kernel_ticks >= d->ip6_router_until) {
+        d->ip6_has_router = 0;
+        d->ip6_router_until = 0;
+        kprintf(KERN_INFO "net: %s ipv6 default router lifetime ended\n", d->name);
+    }
+}
+
+void ipv6_dev_set_disabled(netdev_t *d, int disable)
+{
+    int lo = d == &d->net_ns->lo;
+    if (!disable == !d->ip6_cnf.disable_ipv6) { d->ip6_cnf.disable_ipv6 = disable; return; }
+    d->ip6_cnf.disable_ipv6 = disable;
+    if (disable) {
+        ipv6_conf_free(d);                        /* root's addresses */
+        route6_flush_dev(d);                      /* and routes */
+        ipv6_autoconf_forget(d, "ipv6 disabled"); /* SLAAC's, the default router */
+        memset(&d->ip6_ll, 0, sizeof(d->ip6_ll));
+        if (lo) memset(&d->ip6, 0, sizeof(d->ip6));   /* ::1 */
+        return;
+    }
+    if (lo) { if (!d->admin_down) d->ip6 = in6addr_loopback; return; }   /* down: on the way up */
+    d->ip6_ll_noroute = 0;                        /* fe80::/64 is the link's again */
+    if (d->addr_gen_mode != 1)                    /* IN6_ADDR_GEN_MODE_NONE: root makes its own */
+        ipv6_linklocal_from_mac(d->mac, &d->ip6_ll);
+    if (netdev_usable(d)) ndp_send_rs(d);
+}
+
+int netdev_is_loopback(const netdev_t *d) { return d == &d->net_ns->lo; }
+
+netdev_t *net_local4(net_namespace_t *ns, uint32_t ip)
+{
+    netdev_t *d;
+    for (int i = 0; (d = net_dev_in(ns, i)); i++) {
+        if (!d->ip) continue;   /* set down, it keeps them, as Linux: what it sends is dropped */
+        if (d->ip == ip) return d;
+        if (netdev_is_loopback(d) && (ip & d->mask) == (d->ip & d->mask)) return d;
+    }
+    return NULL;
+}
+
+int net_unreachable4(const netdev_t *d, uint32_t dst)
+{
+    return netdev_is_loopback(d) && net_local4(d->net_ns, dst) != d;
+}
+
+int net_lo6_reachable(net_namespace_t *ns)
+{
+    return !ns->lo.admin_down && ipv6_addr_owned(&ns->lo, &in6addr_loopback);
+}
+
+/* Linux's NETDEV_UP for a loopback device: 127.0.0.1/8 unless it has an IPv4
+ * address already, ::1 unless IPv6 is off on it or root added it. Down keeps
+ * the IPv4 address and drops the kernel's ::1 (addrconf_ifdown). */
+static void net_loopback_admin(netdev_t *d, int up)
+{
+    if (!up) { memset(&d->ip6, 0, sizeof(d->ip6)); return; }
+    if (!d->ip) { d->ip = 0x7f000001; d->mask = 0xff000000; d->static_ip = 1; }
+    if (!d->ip6_cnf.disable_ipv6 && !ipv6_addr_owned(d, &in6addr_loopback)) d->ip6 = in6addr_loopback;
+}
+
+int net_set_admin_up(netdev_t *d, int up)
+{
+    if (up == !d->admin_down) return 0;
+    d->admin_down = !up;
+    if (netdev_is_loopback(d)) net_loopback_admin(d, up);
+    if (d->admin) d->admin(d, up);   /* the driver's part: a radio on or off */
+    if (up) {
+        if (d->link_check) d->link_up = 0;   /* the watcher renews it all, RS included */
+        else ndp_send_rs(d);                 /* none: ask the routers here at once */
+        d->ip6_ll_noroute = 0;               /* fe80::/64 comes back, as Linux */
+        route4_sync_dev(d);
+    } else {
+        route4_flush_dev(d);
+        route6_flush_dev(d);                 /* root's IPv6 routes through it too */
+        ipv6_autoconf_forget(d, "set down");
+    }
+    kprintf(KERN_INFO "%s: set %s by root\n", d->name, up ? "up" : "down");
+    netlink_link_notify(d);
+    return 0;
+}
+
+/* ── init ────────────────────────────────────────────────── */
+
+void net_init(void)
+{
+    netdev_t *lo = &init_net_ns.lo;
+    memcpy(lo->name, "lo", 3);
+    lo->ip      = 0x7f000001;        /* 127.0.0.1 */
+    lo->mask    = 0xff000000;        /* 127/8 */
+    lo->ip6     = in6addr_loopback;  /* ::1 */
+    lo->tx      = lo_tx;
+    lo->rx_lock = (spinlock_t)SPINLOCK_INIT;
+    lo->net_ns  = &init_net_ns;
+    net_register(lo);
+    arp_init();
+
+    char db[16];
+    if (cmdline_get("netdrop", db, sizeof(db))) {
+        int n = 0;
+        for (const char *p = db; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        net_drop_n = n;
+    }
+
+    proc_create("net_rx", net_rx_thread);     /* event-driven RX softirq */
+    proc_create("net_link", net_link_thread); /* carrier hotplug watcher */
+}
+
+/* Point /etc/resolv.conf at the DHCP-supplied nameserver, replacing the static
+ * default so name resolution follows the network we actually joined. This is
+ * the root the kernel booted in (the initramfs): a root that init switches to
+ * later never sees it and links its own /etc/resolv.conf to /proc/net/pnp. */
+static void write_resolv_conf(uint32_t dns)
+{
+
+    char buf[40];
+    int n = 0;
+    for (const char *p = "nameserver "; *p; p++) buf[n++] = *p;
+    for (int i = 0; i < 4; i++) {
+        uint8_t v = (uint8_t)(dns >> (24 - i * 8));
+        if (v >= 100) buf[n++] = '0' + v / 100;
+        if (v >= 10)  buf[n++] = '0' + (v / 10) % 10;
+        buf[n++] = '0' + v % 10;
+        buf[n++] = (i < 3) ? '.' : '\n';
+    }
+    vfs_unlink("/etc/resolv.conf");
+    vfs_kernel_install("/etc/resolv.conf", buf, n);
+}
+
+/* Who configures the NICs' addresses. Booted into a distribution's root (root=),
+ * its network manager does, as on Linux, where the kernel takes no address unless
+ * ip= asks: an address the kernel took first made NetworkManager call the device
+ * externally managed and never finish, so NetworkManager-wait-online held the
+ * boot for 60 s (Casper's Debian 12, 12-20). Without root= (REaOS's own
+ * initramfs) nobody else will, so the kernel does. ip=dhcp|on|any|both and
+ * ip=off|none say so either way. Decided once, at the first configuration. */
+static int net_autoconf = -1;
+
+static int net_kernel_configures(void)
+{
+    if (net_autoconf >= 0) return net_autoconf;
+    char v[16];
+    if (cmdline_get("ip", v, sizeof v)) {
+        net_autoconf = !(strcmp(v, "off") == 0 || strcmp(v, "none") == 0);
+        if (strcmp(v, "dhcp") && strcmp(v, "on") && strcmp(v, "any") && strcmp(v, "both") && net_autoconf)
+            kprintf(KERN_WARN "net: ip=%s: only dhcp, on, any, both, off and none are known; taking dhcp\n", v);
+    } else {
+        net_autoconf = !rootfs_wanted();
+    }
+    if (!net_autoconf)
+        kprintf(KERN_INFO "net: addresses left to the system's network manager (ip=dhcp to have the kernel take them)\n");
+    return net_autoconf;
+}
+
+/* Configure one NIC: DHCPv4 (falling back to its driver static IP) + IPv6
+ * stateless autoconfig (RS → SLAAC). Reused by boot and the link watcher. */
+static void net_dhcp_one(netdev_t *d, int can_sleep)
+{
+    if (!d || !d->poll || netdev_is_loopback(d)) return;
+    if (!net_kernel_configures()) return;
+
+    uint32_t dns = 0;
+    if (d->static_ip) {
+        /* an address root gave is kept: Linux has no DHCP of its own either */
+    } else if (dhcp_configure(d, &dns, can_sleep) == 0) {
+        route4_sync_dev(d);   /* new lease: its subnet and gateway */
+        /* Renew halfway: a router that reassigns an expired address cuts the
+         * machine off while its own view of the network still looks fine. */
+        uint32_t half = dhcp_last_lease ? dhcp_last_lease / 2 : 1800;
+        d->renew_tick = kernel_ticks + (uint64_t)(half ? half : 60) * TIMER_HZ;
+        d->dns = dns;   /* /proc/net/pnp: what a switched-to root reads */
+        if (dns && !d->keep_dns) write_resolv_conf(dns);
+    } else {
+        kprintf(KERN_WARN "dhcp: %s no response, keeping %u.%u.%u.%u\n", d->name,
+                (d->ip >> 24) & 0xff, (d->ip >> 16) & 0xff,
+                (d->ip >> 8) & 0xff, d->ip & 0xff);
+    }
+
+    ndp_send_rs(d);
+    uint64_t deadline = kernel_ticks + 3 * TIMER_HZ;   /* ~3s — a real router's RA can lag */
+    while (kernel_ticks < deadline && in6_is_unspec(&d->ip6)) {
+        if (can_sleep) task_sleep_until(kernel_ticks + 1);   /* net_rx is polling */
+        else           net_poll();
+    }
+    if (!in6_is_unspec(&d->ip6))
+        kprintf(KERN_INFO "net: %s slaac configured a global ipv6 address\n", d->name);
+}
+
+/* Configure every real NIC. Run after the drivers register and the VFS is up. */
+volatile int net_boot_done;
+
+void net_dhcp_all(void)
+{
+    for (int i = 0; i < ndevs; i++) {
+        netdev_t *d = devs[i];
+        if (!d->poll || netdev_is_loopback(d)) continue;
+        /* A device with a carrier watcher has no carrier until the watcher's
+         * first round (within a second) finds one and configures it; one
+         * without has one always. Taking every device as up showed a carrier
+         * on a Wi-Fi interface that had joined nothing, to sysfs and
+         * rtnetlink, until that round. link_check is the watcher's alone:
+         * drivers keep link state in it, so it is not called from here. */
+        d->link_up = d->link_check ? 0 : 1;
+        /* A NIC with a carrier watcher (link_check) is configured by the net_link
+         * thread, not here — doing both would run two net_dhcp_one at once and
+         * race the driver's poll. NICs without link_check (e.g. virtio) have no
+         * watcher, so configure them synchronously at boot. */
+        if (!d->link_check) net_dhcp_one(d, 0);   /* boot path: must not sleep */
+    }
+    net_boot_done = 1;
+}
+
+/* Carrier watcher: link hotplug. A NIC driver exposes link_check(); on a
+ * down→up transition (cable replugged) the address config is renewed (DHCP + RS/
+ * SLAAC), on up→down the carrier is marked off. NICs without link_check are
+ * assumed always-up and skipped. Runs in its own blockable thread (net_dhcp_one
+ * polls), woken ~1 Hz by the deadline sweep. */
+static void net_link_thread(void)
+{
+    for (;;) {
+        task_sleep_until(kernel_ticks + TIMER_HZ);   /* ~1s */
+        for (int i = 0; i < ndevs; i++) ipv6_autoconf_expire(devs[i]);
+        for (int i = 0; i < ndevs; i++) {
+            netdev_t *d = devs[i];
+            if (!d->poll || !d->link_check || netdev_is_loopback(d)) continue;
+            if (d->admin_down) continue;   /* root took it down: no DHCP, no events */
+            int up = d->link_check(d);
+            if (up && !d->link_up) {
+                kprintf(KERN_INFO "%s: link up, renewing address configuration\n", d->name);
+                d->link_up = 1;
+                netlink_link_notify(d);
+                /* maybe another network now: what the old routers taught goes,
+                 * and the RS below learns this one's (none: no IPv6 here) */
+                ipv6_autoconf_forget(d, "link up again");
+                net_dhcp_one(d, 1);
+            } else if (!up && d->link_up) {
+                kprintf(KERN_WARN "%s: link down (carrier lost)\n", d->name);
+                d->link_up = 0;
+                netlink_link_notify(d);
+            } else if (up && d->link_up && d->renew_tick && kernel_ticks >= d->renew_tick) {
+                d->renew_tick = kernel_ticks + 60 * TIMER_HZ;   /* tries again in a minute */
+                net_dhcp_one(d, 1);
+            } else if (up && d->link_up && d->ip == 0 && kernel_ticks >= d->renew_tick) {
+                d->renew_tick = kernel_ticks + 20 * TIMER_HZ;   /* an IPv6 address is no lease */
+                /* link up but still unconfigured — boot config raced a slow first
+                 * reply, or the DHCP server/router came up later. Keep retrying
+                 * like a client daemon until we get an address. */
+                net_dhcp_one(d, 1);
+            }
+        }
+    }
+}

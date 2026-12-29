@@ -1,0 +1,160 @@
+REaOS Desktop — modified 2026-12-29 from source b0e0d1de.
+Identity, boot mark, shell, desktop and live build changed.
+Original notices follow.
+
+Ranix kernel
+Copyright (c) 2026 RasifoX
+Licensed under the EUPL
+
+The licensor is RasifoX. Ranix is RasifoX's personal project, developed under
+the Staz Labs umbrella; Staz Labs is not the licensor. Contributors keep the
+copyright in their own changes and license them under the same terms (see
+CONTRIBUTING.md). SPDX: EUPL-1.2. See LICENSE.
+
+LICENSE is the English text of the European Union Public Licence v1.2 as
+published by the European Commission:
+  https://joinup.ec.europa.eu/sites/default/files/custom-page/attachment/2020-03/EUPL-1.2%20EN.txt
+  (fetched 2026-11-09, sha256 6fc9e709ccbfe0d77fbffa2427a983282be2eb88e47b1cdb49f21a83b4d1e665)
+The same licence is published in all official EU languages at
+  https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12
+and in Commission Implementing Decision (EU) 2017/863.
+
+The names "Ranix" and "Baron", and the Baron drawings, are not licensed under
+the EUPL (EUPL Article 5, "Legal Protection"). See LICENSING.md.
+
+-------------------------------------------------------------------------------
+Third-party components
+-------------------------------------------------------------------------------
+
+The files below are not Ranix's own work, or contain parts that are not. They
+keep their own licences and notices; the EUPL does not replace them. Each
+licence listed here allows the code to be distributed together with EUPL code
+as long as its notice is kept.
+
+1. ACPICA (ACPI Component Architecture)
+   Path:      drivers/acpi/acpica/
+   Origin:    acpica-unix 20230628 (Ubuntu source package acpica-unix_20230628.orig.tar.gz,
+              sha256 02292a8ea5efdbde16b88b23f620ae4170c5ae0a41e69ab62de9e2ffeda3c21f),
+              imported unchanged. See drivers/acpi/acpica/NOTICE.
+   Copyright: Copyright (C) 2000 - 2023, Intel Corp.
+   Licence:   dual: a BSD-3-Clause-style licence, or GPL-2.0. Ranix uses the
+              BSD-style option. The full text is in the header of every file.
+              SPDX: BSD-3-Clause OR GPL-2.0-only (as tagged in Linux).
+   Note:      the BSD-style option asks that binary redistributions carry a
+              disclaimer substantially similar to its "NO WARRANTY" text. This
+              NOTICE and EUPL Article 7 do that.
+
+2. Intel i915 graphics driver, MIT-licensed parts
+   Path:      drivers/gpu/drm/i915/
+   Origin:    Linux 6.1.176 drivers/gpu/drm/i915 (Debian linux-source-6.1 6.1.176-1).
+              Only files whose SPDX identifier is MIT were used. See
+              drivers/gpu/drm/i915/NOTICE for what was copied unchanged and what
+              was changed.
+   Copyright: Copyright (c) Intel Corporation (years as in each file header),
+              and the Ranix contributors for the changes
+   Licence:   MIT (SPDX: MIT). Text in drivers/gpu/drm/i915/NOTICE and in the
+              file headers. The Ranix changes in this directory are also offered
+              under MIT, as their SPDX lines say.
+
+3. Spleen 8x16 bitmap font
+   Path:      kernel/tty/font_spleen.h
+   Origin:    https://github.com/fcambus/spleen, spleen-8x16.bdf; the 995 glyphs
+              used are identical to release 2.2.0.
+   Copyright: Copyright (c) 2018-2026, Frederic Cambus
+   Licence:   BSD-2-Clause. Full text in the file header.
+
+4. LinuxKPI compatibility headers
+   Path:      drivers/gpu/linuxkpi/include/linux/
+   Origin:    written for Ranix; they re-create the names of Linux kernel helper
+              macros (FIELD_PREP, BIT, ...) so the i915 code above compiles.
+   Licence:   BSD-2-Clause (SPDX line in each file).
+
+5. FreeBSD rtwn(4) parts in the RTL8723BE Wi-Fi driver
+   Path:      drivers/net/rtw8723.c
+   Origin:    clean-room rewrite (2026-11-09) from FreeBSD sys/dev/rtwn (main
+              branch): rtl8723b/, rtl8723b/usb/, rtl8192e/, rtl8188e/pci/,
+              rtl8192c/, rtl8192c/pci/, pci/, if_rtwn*.c. Register names,
+              power-on, firmware upload, efuse and PCIe ring steps were adapted.
+              No Linux or other GPL source was used.
+   Copyright: Copyright (c) 2010 Damien Bergamini; (c) 2014, 2017 Kevin Lo;
+              (c) 2015 Stefan Sperling; (c) 2015-2016 Andriy Voskoboinyk;
+              (c) 2017-2018 Farhan Khan; (c) 2026 Ahmad Khalifa
+   Licence:   ISC (Bergamini, Lo 2014, Sperling, Voskoboinyk, Khan) and
+              BSD-2-Clause (Lo 2017, Khalifa). Both texts are in the file header.
+              SPDX: EUPL-1.2 AND ISC AND BSD-2-Clause.
+   Firmware:  the driver loads rtlwifi/rtl8723befw_36.bin, which is not part of
+              Ranix. It comes from linux-firmware under Realtek's binary
+              redistribution licence (LICENCE.rtlwifi_firmware.txt: redistribution
+              in binary form without modification, notice and disclaimer kept,
+              no reverse engineering). It is not GPL. An image that ships the
+              file must ship that licence text with it.
+
+6. FreeBSD GENET parts in the Raspberry Pi 4 Ethernet driver
+   Path:      drivers/net/bcmgenet.c
+   Origin:    clean-room rewrite (2026-11-09) from FreeBSD
+              sys/arm64/broadcom/genet/if_genet.c and if_genetreg.h, themselves
+              derived from NetBSD's bcmgenet.c. Register map, reset, ring set-up,
+              MDIO and RX filter steps were adapted. No U-Boot, Linux or other
+              GPL source was used.
+   Copyright: Copyright (c) 2020 Michael J Karels; (c) 2016, 2020 Jared McNeill
+   Licence:   BSD-2-Clause. Full text in the file header.
+              SPDX: EUPL-1.2 AND BSD-2-Clause.
+
+7. Linux mt76 parts in the MediaTek MT7922 Wi-Fi driver
+   Path:      drivers/net/mt7922_hw.c, drivers/net/mt7922_hw.h,
+              drivers/net/mt7922_fw.c, drivers/net/mt7922_fw.h,
+              drivers/net/mt7922_mcu.c, drivers/net/mt7922_mcu.h
+   Origin:    Linux 6.12 drivers/net/wireless/mediatek/mt76 (mt7921/pci.c,
+              mt7921/pci_mcu.c, mt7921/mcu.c, mt792x_regs.h, mt7921/regs.h,
+              mt792x_core.c, mt792x_dma.c, dma.{c,h}, mcu.c,
+              mt76_connac_mcu.{c,h}), files tagged ISC in that release. The host
+              address map, register addresses and bits, the bring-up order and
+              timeouts, the DMA ring and MCU message formats, the firmware download
+              sequence, and the firmware container layouts were adapted; the code
+              is written for Ranix. (Later mt76 releases moved to
+              BSD-3-Clause-Clear; none of that code was used.)
+   Copyright: Copyright (C) 2016 Felix Fietkau; Copyright (C) 2019 Lorenzo Bianconi;
+              Copyright (C) 2020 MediaTek Inc.
+   Licence:   ISC. Full text in the file headers. SPDX: EUPL-1.2 AND ISC.
+   Firmware:  not in this tree. The MT7922 needs mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin
+              and mediatek/WIFI_RAM_CODE_MT7922_1.bin from linux-firmware, under
+              MediaTek's licence (LICENSES/LICENCE.mediatek there): redistribution
+              allowed for use with devices containing MediaTek chipsets, not as part
+              of a GPL-covered work. An image that ships the files must ship that
+              licence text with them.
+
+-------------------------------------------------------------------------------
+Interfaces and reference material (no code copied)
+-------------------------------------------------------------------------------
+
+Ranix implements the Linux system call ABI and several Linux device uAPIs
+(io_uring, DRM, i915, termios, signalfd, statx, ...). Numbers, constants and
+structure layouts are transcribed so that unmodified Linux programs run; the
+transcriptions are Ranix's own and are checked against the published headers.
+Some drivers were written with the help of public datasheets and of other
+operating systems' drivers, named in the file headers (for example
+drivers/net/rtl8168.c: FreeBSD and OpenBSD re(4), SerenityOS, Realtek
+datasheets).
+
+-------------------------------------------------------------------------------
+Removed or replaced before the first EUPL release
+-------------------------------------------------------------------------------
+
+- kernel/tty/font8x16.h: matched the Linux kernel's GPL-2.0 font_8x16.c. Unused;
+  deleted. Spleen (above) is the console font.
+- doomgeneric/: GPL-2.0-or-later (one file GPL-3.0-or-later). Not part of the
+  kernel; moved out of this tree.
+- drivers/net/bcmgenet.c (Raspberry Pi 4 Ethernet): the earlier version's
+  header named GPL drivers as its documentation, and a similarity scan found the
+  structure of U-Boot's GPL-2.0+ driver in it. Replaced by a clean-room rewrite
+  from FreeBSD's BSD-2-Clause driver (item 6 above).
+- drivers/net/rtw8723.c (Realtek RTL8723BE Wi-Fi): a side-by-side reading found
+  the bring-up sequences and constants of Linux rtlwifi/rtl8723be (GPL-2.0) in
+  the earlier version, although its header said otherwise. Replaced by a
+  clean-room rewrite from FreeBSD rtwn(4), ISC and BSD-2-Clause (item 5 above).
+- arch/aarch64/linker_raspi4.ld and vdso/vdso_layout.lds were rewritten from
+  scratch; the old raspi4 script carried lines from the MIT-licensed
+  raspi3-tutorial (Copyright bzt). Output is byte-identical.
+
+Older Ranix code published elsewhere (github.com/RasifoX/ranix, and the ranix.org
+text that called it "GPLv2") is not covered by this notice.

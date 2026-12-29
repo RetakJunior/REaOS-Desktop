@@ -1,0 +1,9 @@
+/out/
+/target/
+*.vdi
+*.vmdk
+*.iso
+*.log
+!docs/results/*.log
+__pycache__/
+*.py[cod]

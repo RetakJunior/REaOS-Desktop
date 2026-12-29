@@ -1,0 +1,6 @@
+#!/bin/bash
+# Static musl from a read-only toolchain prefix, for the isolated build.
+set -eu
+lib=/opt/usr/lib/x86_64-linux-musl
+exec clang -fuse-ld=lld -nostdinc -isystem /opt/usr/include/x86_64-linux-musl \
+    -nostdlib -fno-pie "$lib/crt1.o" "$lib/crti.o" "$@" "$lib/libc.a" "$lib/crtn.o"

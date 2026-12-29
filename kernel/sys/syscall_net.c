@@ -1,0 +1,4274 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* ── socket syscalls ─────────────────────────────────────── */
+
+static void unix_reg_remove(socket_t *s); /* forward */
+
+#define MSG_TRUNC_   0x20   /* in: return a datagram's real length; out: it was cut short */
+#define MSG_DONTWAIT 0x40
+#define MSG_PEEK_    0x02   /* look at the queue, leave it as it is */
+
+/* A nonblocking fd must not sleep in recv* any more than in read(). */
+static int sock_nonblocking(int fd, int flags)
+{
+    vfs_file_t *f = fd_get(task_current()->fds, fd);
+    return (flags & MSG_DONTWAIT) || (f && (f->flags & O_NONBLOCK));
+}
+
+/* ::ffff:a.b.c.d → a.b.c.d (host order) */
+static int in6_v4mapped(const in6_addr_t *a, uint32_t *v4)
+{
+    const uint8_t *b = a->s6;
+    for (int i = 0; i < 10; i++) if (b[i]) return 0;
+    if (b[10] != 0xff || b[11] != 0xff) return 0;
+    *v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | b[15];
+    return 1;
+}
+
+static void in6_set_v4mapped(in6_addr_t *a, uint32_t v4)
+{
+    memset(a->s6, 0, 10);
+    a->s6[10] = a->s6[11] = 0xff;
+    a->s6[12] = (uint8_t)(v4 >> 24); a->s6[13] = (uint8_t)(v4 >> 16);
+    a->s6[14] = (uint8_t)(v4 >> 8);  a->s6[15] = (uint8_t)v4;
+}
+
+static int sock_at_eof(const socket_t *s)
+{
+    /* a plain datagram socket has no end, as Linux: one that sends by name never
+     * had a peer, and a pair's survivor waits as Linux's does (LTP bind05 read
+     * 0 at once); only shutdown ends it. Streams and seqpacket end with the peer. */
+    if (s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket) return s->unix_rd_eof;
+    if (s->domain == AF_UNIX) return s->unix_peer == NULL || s->unix_rd_eof;
+    return s->type == SOCK_STREAM &&
+           (s->rd_shut || s->tcp_state == TCP_CLOSE_WAIT || s->tcp_state == TCP_CLOSED ||
+            s->tcp_state == TCP_LAST_ACK   || s->tcp_state == TCP_TIME_WAIT ||
+            s->tcp_state == TCP_CLOSING);
+}
+
+/* What a read at the end of the stream returns: an aborted connection says so,
+ * once; a plain EOF is 0. */
+static long sock_eof_rc(socket_t *s)
+{
+    /* a unix stream or seqpacket socket that was never connected (no peer ever:
+     * pc_set comes with connect, accept and socketpair) has no stream to end:
+     * Linux says EINVAL for a stream, ENOTCONN for seqpacket. REaOS read 0, and
+     * splice from it to a pipe "succeeded" (LTP splice07). */
+    if (s->domain == AF_UNIX && !s->unix_peer && !s->pc_set && !s->unix_rd_eof)
+        return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
+    if (s->domain == AF_UNIX || !s->so_error) return 0;
+    long e = s->so_error;
+    s->so_error = 0;
+    return -e;
+}
+
+/* A socket call's iovecs as they arrive from the caller, checked once before
+ * any of them is summed or copied, as Linux's import_iovec: a length negative
+ * as the ABI's ssize_t is EINVAL, and the lengths are cut so that their sum
+ * stays within MAX_RW_COUNT (INT_MAX rounded down to a page). Every sum of
+ * iov lengths below is then at most that and cannot wrap. Before this, on
+ * 32-bit mips three iovecs of 0x60000000, 0x60000000 and 0x40000010 bytes
+ * (each passing access_ok under the 2 GB user limit) summed to 0x10:
+ * sendmsg_gather allocated 16 bytes and copied the first iovec into them. */
+#define MAX_RW_COUNT ((size_t)0x7FFFF000)
+static long sock_iov_import(k_iovec *iov, uint64_t niov)
+{
+    size_t total = 0;
+    for (uint64_t i = 0; i < niov; i++) {
+        size_t len = (size_t)iov[i].len;
+        if (len > ((size_t)-1 >> 1)) return -EINVAL;
+        if (len > MAX_RW_COUNT - total) { len = MAX_RW_COUNT - total; iov[i].len = len; }
+        total += len;
+    }
+    return 0;
+}
+
+/* One netlink datagram: the whole iovec is one request, never one per iovec. */
+static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
+                     const void *uaddr, uint32_t addrlen, int kind)
+{
+    size_t total = 0;
+    for (uint64_t i = 0; i < niov; i++) {
+        if (iov[i].len > NETLINK_SEND_MAX || total + iov[i].len > NETLINK_SEND_MAX)
+            return -EMSGSIZE;
+        total += (size_t)iov[i].len;
+    }
+    sockaddr_nl_t a = { .nl_family = AF_NETLINK };
+    if (uaddr && addrlen) {
+        if (addrlen < sizeof(a)) return -EINVAL;
+        if (copy_from_user(&a, uaddr, sizeof(a)) != 0) return -EFAULT;
+        if (a.nl_family != AF_NETLINK) return -EINVAL;
+        if (s->proto == NETLINK_ROUTE) {
+            if (a.nl_pid) return -ECONNREFUSED;   /* only the kernel listens here */
+            if (a.nl_groups) return -EOPNOTSUPP;   /* no multicast */
+        }
+    }
+    if (total == 0 && s->proto == NETLINK_ROUTE) return 0;
+
+    uint8_t *kb = kmalloc(total ? total : 1);
+    if (!kb) return -ENOMEM;
+    size_t off = 0;
+    for (uint64_t i = 0; i < niov; i++) {
+        if (iov[i].len && copy_from_buf(kb + off, iov[i].base, (size_t)iov[i].len, kind) != 0) {
+            kfree(kb);
+            return -EFAULT;
+        }
+        off += (size_t)iov[i].len;
+    }
+    long r = s->proto == NETLINK_KOBJECT_UEVENT
+           ? netlink_uevent_send(s, kb, (uint32_t)total, a.nl_pid, a.nl_groups)
+           : netlink_request(s, kb, total);
+    kfree(kb);
+    return r < 0 ? r : (long)total;
+}
+
+static long nl_name_to_user(const socket_t *s, void *uaddr, uint32_t *uaddrlen, int peer)
+{
+    sockaddr_nl_t a = { .nl_family = AF_NETLINK };
+    if (!peer) { a.nl_pid = s->nl_pid; a.nl_groups = s->nl_groups; }
+    uint32_t have;
+    if (copy_from_user(&have, uaddrlen, sizeof(have)) != 0) return -EFAULT;
+    if (have > sizeof(a)) have = sizeof(a);
+    if (copy_to_user(uaddr, &a, have) != 0) return -EFAULT;
+    uint32_t full = sizeof(a);
+    return copy_to_user(uaddrlen, &full, sizeof(full)) ? -14 : 0;
+}
+
+/* An AF_UNIX stream end goes: its peer sees EOF, a blocked recv or send there
+ * wakes. */
+static void unix_unpeer(socket_t *s)
+{
+    socket_t *peer = s->unix_peer;
+    s->unix_peer = NULL;
+    if (peer && peer->unix_peer == s) {
+        peer->unix_peer = NULL;
+        /* wake peer's blocked recv — empty queue + no peer = EOF */
+        uint64_t f = spin_lock_irq(&peer->recv_lock);
+        process_t *w = peer->recv_waiter;
+        peer->recv_waiter = NULL;
+        spin_unlock_irq(&peer->recv_lock, f);
+        if (w) task_wake(w);
+        /* wake peer's blocked send */
+        process_t *sw = peer->connect_waiter;
+        peer->connect_waiter = NULL;
+        if (sw) task_wake(sw);
+    }
+}
+
+static int sock_close_vfs(vfs_file_t *file)
+{
+    socket_t    *s  = (socket_t *)file->inode->priv;
+    vfs_inode_t *in = file->inode;
+
+    if (s->domain == AF_UNIX) {
+        if (s->unix_path_len > 0) {
+            unix_reg_remove(s);
+            poll_notify();   /* a sender waiting for room in this one looks again */
+        }
+        if (s->tcp_state == TCP_LISTEN) {
+            /* a listener's unaccepted connections go with it, as Linux's
+             * unix_release_sock: each client sees its end closed, and a
+             * connect() waiting for room wakes to find no listener */
+            uint64_t qf = spin_lock_irq(&s->recv_lock);
+            s->tcp_state = TCP_CLOSED;
+            socket_t *q = sock_acceptq_detach_locked(s);
+            spin_unlock_irq(&s->recv_lock, qf);
+            wake_up(&s->accept_wq);
+            while (q) {
+                socket_t *next = q->accept_head;   /* the list link */
+                q->accept_head = NULL;
+                unix_unpeer(q);
+                sock_free(q);
+                q = next;
+            }
+        }
+        unix_unpeer(s);
+        sock_free(s);
+        in->priv = NULL;   /* socket freed; vfs_close frees the inode (avoid double free) */
+        unix_gc();         /* a loop of passed sockets may have lost its last way in */
+        return 0;
+    }
+
+    if (s->type == SOCK_STREAM &&
+        s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN) {
+        tcp_close(s);
+        if (!tcp_orphan(s)) {
+            in->priv = NULL;
+            return 0;
+        }
+    }
+    if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN)
+        tcp_listener_abort(s);
+    sock_free(s);
+    in->priv = NULL;   /* socket freed; vfs_close frees the inode (avoid double free) */
+    return 0;
+}
+
+/* A reader took from s's queue: a sender to it waiting for room (blocked in
+ * unix_send_wait or in poll for POLLOUT) looks again. Only the key is used. */
+static void unix_dequeued(socket_t *s)
+{
+    if (s->domain == AF_UNIX && s->unix_peer) sock_notify(s->unix_peer);
+}
+
+static int sock_poll_vfs(vfs_file_t *file)
+{
+    socket_t *s = (socket_t *)file->inode->priv;
+    if (!s) return 0;
+    /* a listening socket is readable when a completed connection is queued for
+     * accept() — select()/poll()-driven servers (dropbear) wait on exactly this,
+     * never on recv_head, so without it the listen fd never signals POLLIN. */
+    if (s->tcp_state == TCP_LISTEN) {
+        uint64_t lf = spin_lock_irq(&s->recv_lock);
+        int ready = (s->accept_head != NULL);
+        spin_unlock_irq(&s->recv_lock, lf);
+        return ready ? 0x0001 : 0;
+    }
+    /* a nonblocking connect() still in handshake is neither readable nor
+     * writable; once it settles (ESTABLISHED or error) the socket becomes
+     * writable so poll(POLLOUT) returns and getsockopt(SO_ERROR) reports it. */
+    if (s->connect_inprog && s->type == SOCK_STREAM) {
+        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV)
+            return 0;
+        /* connect failed: POLLOUT so SO_ERROR is read, and POLLERR|POLLHUP as Linux
+         * gives, which is all some clients look at (libcups: a refused connection
+         * read as connected, then retried thousands of times a second) */
+        if (s->tcp_state == TCP_CLOSED)
+            return 0x0004 | 0x0008 | 0x0010;
+        s->connect_inprog = 0;   /* connected — resume normal readability checks */
+    }
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    int has_data = (s->recv_head != NULL);
+    spin_unlock_irq(&s->recv_lock, f);
+    if (s->domain == AF_PACKET && s->pk_ring) has_data = packet_ring_readable(s);
+    int out = 0x0004;
+    if (s->domain != AF_UNIX && s->type == SOCK_STREAM &&
+        (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) && !tcp_can_send(s)) {
+        s->poll_out_blocked = 1;
+        out = tcp_can_send(s) ? 0x0004 : 0;   /* an ACK may have just gone by */
+    }
+    if (s->domain == AF_UNIX && !unix_can_send(s)) out = 0;   /* the peer's queue is full */
+    /* the read side is closed (own SHUT_RD, or the peer's FIN or SHUT_WR):
+     * POLLRDHUP, as Linux gives for a stream socket */
+    int eof = sock_at_eof(s);
+    int rdhup = eof && s->type == SOCK_STREAM ? 0x2000 : 0;
+    /* a unix stream or seqpacket socket without a peer (it closed, or there was
+     * never one) is hung up: POLLHUP, as Linux's unix_poll gives once the
+     * connection is in TCP_CLOSE. plymouth --wait watches for it to learn that
+     * plymouthd quit; without it the boot waited in plymouth-quit-wait forever. */
+    int hup = s->domain == AF_UNIX && (s->type == SOCK_STREAM || s->unix_seqpacket) &&
+              s->unix_peer == NULL ? 0x0010 : 0;
+    return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
+}
+
+/* All of it on a blocking socket, as much as fits otherwise. A buffer the size of
+ * the request would be copied again for every short return of one segment. */
+#define TCP_COPY_MAX 65536UL
+static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
+{
+    if (!len && !s->tcp_hold_len) return 0;
+    /* bytes an earlier MSG_MORE send held go first, in the same segment */
+    uint8_t *kbuf = kmalloc(TCP_HOLD_MAX + (len < TCP_COPY_MAX ? len : TCP_COPY_MAX));
+    if (!kbuf) return -ENOMEM;
+    size_t held = s->tcp_hold_len ? tcp_hold_take(s, kbuf) : 0;
+    size_t done = 0;
+    long err = 0;
+    while ((done < len || held) && !err) {
+        size_t n = len - done < TCP_COPY_MAX ? len - done : TCP_COPY_MAX;
+        const char *from = (const char *)buf + done;
+        if (n && copy_from_buf(kbuf + held, from, n, kind) != 0) {
+            err = -14;
+            break;
+        }
+        n += held;
+        for (size_t off = 0; off < n; ) {
+            process_t *self = task_current();
+            self->net_lo_inline = 1;
+            int rc = tcp_send(s, kbuf + off, n - off > 65535 ? 65535 : (uint16_t)(n - off));
+            self->net_lo_inline = 0;
+            net_lo_drain();     /* before any wait: the peer's ACK comes from this drain */
+            if (rc == -11) {
+                if (nonblock) { err = -11; break; }
+                err = tcp_send_wait(s);
+                if (err) break;
+                continue;
+            }
+            if (rc < 0) { err = rc; break; }
+            off += (size_t)rc;
+            size_t mine = (size_t)rc;   /* the caller's bytes: past the held ones */
+            if (held) { size_t h = mine < held ? mine : held; held -= h; mine -= h; }
+            done += mine;
+        }
+        held = 0;
+    }
+    kfree(kbuf);
+    return done || !len ? (long)done : err;
+}
+
+/* TCP MSG_MORE: hold a small send for the next (tcp_hold_put). 1 with *r set when held. */
+static int tcp_more_hold(socket_t *s, const void *buf, size_t len, int flags, int kind, long *r)
+{
+    if (!(flags & 0x8000 /* MSG_MORE */) || s->type != SOCK_STREAM || s->domain == AF_UNIX ||
+        !len || len >= TCP_HOLD_MAX)
+        return 0;
+    uint8_t *k = kmalloc(len), *spare = s->tcp_hold ? NULL : kmalloc(TCP_HOLD_MAX);
+    int held = 0;
+    if (k && (s->tcp_hold || spare) && copy_from_buf(k, buf, len, kind) == 0)
+        held = tcp_hold_put(s, k, (uint32_t)len, &spare);
+    kfree(k);
+    kfree(spare);
+    if (held) *r = (long)len;
+    return held;
+}
+
+static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
+{
+    socket_t *s = (socket_t *)file->inode->priv;
+    if (!s) return -EBADF;
+    /* a read of nothing is 0 at once, the data left queued (Linux). The stream
+     * loop below copies nothing for 0 and finds the data still there, so it
+     * went round for good, past SIGKILL. */
+    if (len == 0) return 0;
+    if (s->domain == AF_NETLINK) {
+        k_iovec v = { buf, len };
+        int mflags;
+        return netlink_recv(s, &v, 1, 0, file->flags & O_NONBLOCK, &mflags, NULL, fop_kbuf());
+    }
+    /* blocking read: wait for data in recv queue */
+    while (1) {
+        /* SOCK_STREAM: coalesce queued bytes up to len (no message boundaries). */
+        if (s->type == SOCK_STREAM) {
+            size_t total = 0;
+            while (total < len) {
+                uint64_t f = spin_lock_irq(&s->recv_lock);
+                skb_t *skb = s->recv_head;
+                if (!skb) { spin_unlock_irq(&s->recv_lock, f); break; }
+                s->recv_head = skb->next;
+                if (!s->recv_head) s->recv_tail = NULL;
+                spin_unlock_irq(&s->recv_lock, f);
+                unix_dequeued(s);
+                size_t n = skb->len < (len - total) ? skb->len : (len - total);
+                if (n && fop_copy_to((char *)buf + total, skb->data, n) != 0) {
+                    skb_free(skb);
+                    return total ? (ssize_t)total : -14;
+                }
+                total += n;
+                if (n < skb->len) {
+                    skb->data += n; skb->len -= (uint16_t)n;
+                    uint64_t f2 = spin_lock_irq(&s->recv_lock);
+                    skb->next = s->recv_head; s->recv_head = skb;
+                    if (!s->recv_tail) s->recv_tail = skb;
+                    spin_unlock_irq(&s->recv_lock, f2);
+                    break;
+                }
+                skb_free(skb);
+            }
+            if (total > 0) {
+                tcp_rx_consumed(s, (uint32_t)total);
+                return (ssize_t)total;
+            }
+            goto wait_or_eof;   /* nothing queued */
+        }
+        uint64_t f = spin_lock_irq(&s->recv_lock);
+        skb_t *skb = s->recv_head;
+        if (skb) {
+            s->recv_head = skb->next;
+            if (!s->recv_head) s->recv_tail = NULL;
+            spin_unlock_irq(&s->recv_lock, f);
+            unix_dequeued(s);
+            size_t n = skb->len < len ? skb->len : len;
+            int bad = n && fop_copy_to(buf, skb->data, n) != 0;
+            skb_free(skb);
+            return bad ? -14 : (ssize_t)n;
+        }
+        spin_unlock_irq(&s->recv_lock, f);
+    wait_or_eof:;
+        f = spin_lock_irq(&s->recv_lock);
+        if (s->recv_head) { spin_unlock_irq(&s->recv_lock, f); continue; }
+        /* EOF: TCP half-closed or AF_UNIX peer disconnected */
+        if (sock_at_eof(s)) {
+            spin_unlock_irq(&s->recv_lock, f);
+            return sock_eof_rc(s);
+        }
+        if (file->flags & O_NONBLOCK) {
+            spin_unlock_irq(&s->recv_lock, f);
+            return -EAGAIN;
+        }
+        s->recv_waiter = task_current();
+        task_sleep_unlock(&s->recv_lock, f);
+        if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
+    }
+}
+
+#define UNIX_COPY_MAX 65536UL
+
+#define UNIX_DGRAM_MAX 65535UL   /* skb->len is 16 bits */
+
+/* One packet per skb. A stream goes on until all of it is queued; at the budget a
+ * blocking sender waits for its reader to free some, like a full send buffer. */
+static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonblock)
+{
+    size_t done = 0;
+    /* a datagram goes whole or not at all: Chromium's zygote sends 2 KB requests
+     * over SOCK_SEQPACKET, and a cut one was a launch that silently failed */
+    if (s->type != SOCK_STREAM && len > UNIX_DGRAM_MAX) return -EMSGSIZE;
+    int once = s->type != SOCK_STREAM;   /* an empty datagram is still sent */
+    while (done < len || once) {
+        once = 0;
+        size_t n = s->type != SOCK_STREAM ? len - done
+                 : (len - done < SKB_DATA_MAX ? len - done : SKB_DATA_MAX);
+        int r = unix_send(s, kb + done, (uint16_t)n);
+        if (r == -11) {
+            if (nonblock) return done ? (long)done : -11;
+            if (task_has_actionable_signal()) return done ? (long)done : -4;
+            poll_arm();
+            poll_block((uint64_t)-1);
+            continue;
+        }
+        if (r < 0) return done ? (long)done : r;
+        done += (size_t)r;
+        if (s->type != SOCK_STREAM) break;
+    }
+    return (long)done;
+}
+
+/* write/send on a unix socket from buf, of the given kind (hal.h: a program's
+ * memory, or the kernel's for splice and sendfile): copied in 64 KB pieces, a stream until all of it
+ * is queued (a blocking one waits for room), a datagram whole. send() cut a
+ * stream at one skb, 1536 bytes: asyncio's unix server waited for the rest of a
+ * line that never came (CPython test_asyncio.test_server). */
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind,
+                            const uint8_t *ka, uint32_t addrlen);   /* below, by the name registry */
+
+/* An AF_UNIX datagram socket with no peer object (not a socketpair, not
+ * seqpacket) sends by name, as Linux's do. */
+static int unix_by_name(const socket_t *s)
+{
+    return s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket && !s->unix_peer;
+}
+
+static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
+{
+    if (unix_by_name(s)) return unix_dgram_user(s, buf, len, nonblock, kind, NULL, 0);   /* connect()ed name */
+    size_t done = 0;
+    size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
+    uint8_t *kb = kmalloc(cap ? cap : 1);
+    if (!kb) return -ENOMEM;
+    int once = s->type != SOCK_STREAM;   /* a datagram goes even when empty */
+    while (done < len || once) {
+        once = 0;
+        size_t n = len - done < cap ? len - done : cap;
+        int bad = copy_from_buf(kb, (const uint8_t *)buf + done, n, kind) != 0;
+        if (bad) { kfree(kb); return done ? (long)done : -EFAULT; }
+        long r = unix_send_wait(s, kb, n, nonblock);
+        if (r < 0) { kfree(kb); return done ? (long)done : r; }
+        done += (size_t)r;
+        if ((size_t)r < n || s->type != SOCK_STREAM) break;
+    }
+    kfree(kb);
+    return (long)done;
+}
+
+static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
+                        const void *uaddr, uint32_t addrlen, int kind);
+static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int kind);
+
+static long sock_epipe(long r, int flags);   /* SIGPIPE, below */
+
+static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
+{
+    socket_t *s = (socket_t *)file->inode->priv;
+    if (!s) return -EBADF;
+    int kind = fop_kbuf();   /* a program's buffer, or the kernel's (splice, sendfile) */
+    if (s->domain == AF_NETLINK) {
+        k_iovec v = { (void *)buf, len };
+        return nl_sendv(s, &v, 1, NULL, 0, kind);
+    }
+    if (s->type == SOCK_STREAM || (s->domain == AF_UNIX && s->type == SOCK_DGRAM)) {
+        /* write() always raises SIGPIPE on EPIPE, as Linux */
+        if (s->domain == AF_UNIX) return sock_epipe(unix_send_user(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
+        return sock_epipe(tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
+    }
+    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, kind);
+    if (s->type == SOCK_DGRAM && s->remote_port)   /* a connected UDP socket */
+        return sock_sendto(s, file->flags & O_NONBLOCK, buf, len, NULL, 0, kind);
+    return -ENOSYS;
+}
+
+#define FIONREAD    0x541B   /* = SIOCINQ */
+#define SIOCOUTQ    0x5411   /* = TIOCOUTQ */
+#define SIOCOUTQNSD 0x894B
+
+#define SIOCGIFNAME    0x8910
+#define SIOCGIFCONF    0x8912
+#define SIOCGIFFLAGS   0x8913
+#define SIOCGIFADDR    0x8915
+#define SIOCGIFBRDADDR 0x8919
+#define SIOCGIFNETMASK 0x891b
+#define SIOCGIFMTU     0x8921
+#define SIOCGIFHWADDR  0x8927
+#define SIOCGIFINDEX   0x8933
+#define SIOCGIFTXQLEN  0x8942
+
+/* no device configuration through ioctl: same refusal as a netlink mutation */
+#define SIOCSIFFLAGS   0x8914
+#define SIOCSIFADDR    0x8916
+#define SIOCSIFNETMASK 0x891c
+#define SIOCSIFMTU     0x8922
+#define SIOCSIFNAME    0x8923
+#define SIOCSIFHWADDR  0x8924
+#define SIOCSIFTXQLEN  0x8943
+
+#define IFF_UP        0x1
+#define IFF_BROADCAST 0x2
+#define IFF_LOOPBACK  0x8
+#define IFF_RUNNING   0x40
+#define IFF_MULTICAST 0x1000
+
+#define IFNAMSIZ 16
+#define ARPHRD_ETHER    1
+#define ARPHRD_LOOPBACK 772
+
+/* struct ifreq and struct ifconf with the caller's own layout: the union's
+ * size is set by struct ifmap's unsigned longs and the pointers, so it is 16
+ * bytes on a 32-bit arch and 24 on a 64-bit one (Linux's uapi/linux/if.h). A
+ * fixed 24 wrote 8 bytes past every 32-bit caller's struct (udhcpd's saved
+ * registers on the modem). */
+struct ifmap_abi {
+    unsigned long  mem_start, mem_end;
+    unsigned short base_addr;
+    unsigned char  irq, dma, port;
+};
+
+struct ifreq {
+    char ifr_name[IFNAMSIZ];
+    union {
+        sockaddr_in_t  ifru_addr;
+        short          ifru_flags;
+        int            ifru_ifindex;
+        int            ifru_qlen;
+        int            ifru_mtu;
+        struct { unsigned short sa_family; char sa_data[14]; } ifru_hwaddr;
+        struct ifmap_abi ifru_map;
+        char          *ifru_data;
+    } u;
+};
+_Static_assert(sizeof(struct ifreq) == IFNAMSIZ + (sizeof(long) == 8 ? 24 : 16),
+               "struct ifreq must match the user ABI");
+
+struct ifconf {
+    int   ifc_len;
+    union { char *ifcu_buf; struct ifreq *ifcu_req; } u;
+};
+_Static_assert(sizeof(struct ifconf) == 2 * sizeof(void *), "struct ifconf must match the user ABI");
+
+static netdev_t *ifr_dev(const struct ifreq *r)
+{
+    char name[IFNAMSIZ];
+    memcpy(name, r->ifr_name, IFNAMSIZ);
+    name[IFNAMSIZ - 1] = '\0';
+    for (int i = 0; ; i++) {
+        netdev_t *d = net_dev(i);
+        if (!d) return NULL;
+        if (strcmp(d->name, name) == 0) return d;
+    }
+}
+
+static short ifr_flags(const netdev_t *d)
+{
+    short f = 0;
+    if (!d->admin_down)    f |= IFF_UP;
+    if (netdev_usable(d))  f |= IFF_RUNNING;
+    if (netdev_is_loopback(d)) f |= IFF_LOOPBACK;
+    else                       f |= IFF_BROADCAST | IFF_MULTICAST;
+    return f;
+}
+
+/* A capability over this network namespace (Linux ns_capable(net->user_ns)):
+ * the machine's, or for a namespace made inside a user namespace, the caller's
+ * own set there (a rootless container sets up its loopback). */
+static int net_cap_ok(int cap)
+{
+    process_t *p = task_current();
+    if (capable_task(p, cap)) return 1;
+    net_namespace_t *ns = current_net_ns();
+    user_namespace_t *own = ns && ns->owner ? ns->owner : &init_user_ns;
+    user_namespace_t *mine = p->user_ns ? p->user_ns : &init_user_ns;
+    if (own == &init_user_ns) return 0;
+    for (user_namespace_t *u = own; u; u = u->parent)
+        if (u == mine) return cap_has(p->cap_effective, cap);
+    return 0;
+}
+
+static int net_admin_ok(void) { return net_cap_ok(CAP_NET_ADMIN); }
+
+/* SIOCSIFMTU: used for IPv4 fragmentation; no device here carries more than
+ * 1500, and IPv6 needs 1280 (EINVAL outside). Other set ioctls stay refused
+ * (SIOCSIFFLAGS is in sock_ioctl_ifreq). */
+static int sock_ioctl_ifset(uint32_t cmd, uint64_t arg)
+{
+    if (!net_admin_ok()) return -EPERM;
+    if (cmd != SIOCSIFMTU && cmd != SIOCSIFADDR && cmd != SIOCSIFNETMASK) return -EOPNOTSUPP;
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    netdev_t *d = ifr_dev(&r);
+    if (!d) return -ENODEV;
+    if (cmd == SIOCSIFMTU) {
+        if (r.u.ifru_mtu < 1280 || r.u.ifru_mtu > 1500) return -EINVAL;
+        d->mtu = (uint16_t)r.u.ifru_mtu;
+        return 0;
+    }
+    if (r.u.ifru_addr.sin_family != AF_INET) return -EINVAL;
+    uint32_t a = ntohl(r.u.ifru_addr.sin_addr);
+    if (cmd == SIOCSIFNETMASK) {
+        if (a & (~a >> 1)) return -EINVAL;           /* not a run of ones from the top */
+        d->mask = a;
+    } else {
+        /* Linux devinet_ioctl: a new address takes its class's mask (A /8,
+         * B /16, C /24) until SIOCSIFNETMASK says otherwise; 0.0.0.0 removes it */
+        net_addr4_set(d, a, (a >> 31) == 0 ? 0xff000000u : (a >> 30) == 2 ? 0xffff0000u : 0xffffff00u);
+        return 0;
+    }
+    route4_sync_dev(d);
+    return 0;
+}
+
+/* SIOCADDRT / SIOCDELRT: busybox and net-tools `route add|del`. struct rtentry
+ * in the caller's longs and pointers (so mips32 and x86_64 alike). */
+#define SIOCADDRT 0x890B
+#define SIOCDELRT 0x890C
+#define RTF_UP_      0x0001
+#define RTF_GATEWAY_ 0x0002
+#define RTF_HOST_    0x0004
+struct rtentry_abi {
+    unsigned long   rt_pad1;
+    sockaddr_in_t   rt_dst, rt_gateway, rt_genmask;
+    unsigned short  rt_flags;
+    short           rt_pad2;
+    unsigned long   rt_pad3;
+    void           *rt_pad4;
+    short           rt_metric;   /* the route's metric + 1; 0 = none given */
+    char           *rt_dev;
+    unsigned long   rt_mtu, rt_window;
+    unsigned short  rt_irtt;
+};
+_Static_assert(sizeof(struct rtentry_abi) == (sizeof(long) == 8 ? 120 : 84),
+               "struct rtentry must match the user ABI");
+
+static int sock_ioctl_rt(uint32_t cmd, uint64_t arg)
+{
+    if (!net_admin_ok()) return -EPERM;
+    struct rtentry_abi e;
+    if (copy_from_user(&e, (void *)(uintptr_t)arg, sizeof(e))) return -EFAULT;
+    if (e.rt_dst.sin_family != AF_INET) return -EAFNOSUPPORT;
+    net_namespace_t *ns = current_net_ns();
+    route4_t r;
+    memset(&r, 0, sizeof(r));
+    r.mask = (e.rt_flags & RTF_HOST_) ? 0xffffffffu : ntohl(e.rt_genmask.sin_addr);
+    if (r.mask & (~r.mask >> 1)) return -EINVAL;             /* not a run of ones */
+    r.dst = ntohl(e.rt_dst.sin_addr) & r.mask;
+    if (e.rt_flags & RTF_GATEWAY_) {
+        if (e.rt_gateway.sin_family != AF_INET) return -EINVAL;
+        r.gw = ntohl(e.rt_gateway.sin_addr);
+    }
+    if (e.rt_metric > 0) r.metric = (uint32_t)(e.rt_metric - 1);
+    r.proto = 3;   /* RTPROT_BOOT, as Linux records an ioctl route */
+    if (e.rt_dev) {
+        char name[16];
+        long n = strncpy_from_user(name, e.rt_dev, sizeof(name));
+        if (n < 0) return -EFAULT;
+        if (n >= (long)sizeof(name)) return -ENODEV;
+        netdev_t *d;
+        for (int i = 0; (d = net_dev_in(ns, i)); i++)
+            if (strcmp(d->name, name) == 0) break;
+        if (!d) return -ENODEV;
+        r.dev = d;
+    }
+    if (cmd == SIOCDELRT) return route4_del(ns, &r);
+    return route4_add_user(ns, &r, 0, RT_ADD);
+}
+
+static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
+{
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    netdev_t *d = ifr_dev(&r);
+    if (!d) return -ENODEV;
+    switch (cmd) {
+    case SIOCGIFADDR: {
+        if (!d->ip) return -EADDRNOTAVAIL;   /* no IPv4 address, as Linux says */
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_addr.sin_family = AF_INET;
+        r.u.ifru_addr.sin_addr   = htonl(d->ip);
+        break;
+    }
+    case SIOCGIFNETMASK: {
+        if (!d->ip) return -EADDRNOTAVAIL;
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_addr.sin_family = AF_INET;
+        r.u.ifru_addr.sin_addr   = htonl(d->mask);
+        break;
+    }
+    case SIOCGIFBRDADDR: {
+        /* the subnet's broadcast, from the address and mask as Linux sets it
+         * on SIOCSIFADDR/SIOCSIFNETMASK; none on a device that has no
+         * broadcast (loopback). It was not answered: ifconfig said
+         * "Bcast:[NONE SET]" on the modem. */
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_addr.sin_family = AF_INET;
+        if ((ifr_flags(d) & IFF_BROADCAST) && d->ip)
+            r.u.ifru_addr.sin_addr = htonl(d->ip | ~d->mask);
+        break;
+    }
+    case SIOCGIFFLAGS:
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_flags = ifr_flags(d);
+        break;
+    case SIOCGIFMTU:
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_mtu = (int)netdev_mtu(d);
+        break;
+    case SIOCGIFINDEX: {
+        memset(&r.u, 0, sizeof(r.u));
+        for (int i = 0; ; i++) {
+            netdev_t *e = net_dev(i);
+            if (!e) return -ENODEV;
+            if (e == d) { r.u.ifru_ifindex = i + 1; break; }
+        }
+        break;
+    }
+    case SIOCGIFTXQLEN:
+        memset(&r.u, 0, sizeof(r.u));   /* no queueing discipline: qlen stays 0 */
+        break;
+    case SIOCSIFFLAGS:
+        /* only IFF_UP acts; the other bits describe the device, they are not
+         * switches here. CAP_NET_ADMIN over the namespace: this cuts or
+         * restores a network (a user namespace's root has its own netns'). */
+        if (!net_admin_ok()) return -EPERM;
+        return net_set_admin_up(d, (r.u.ifru_flags & IFF_UP) != 0);
+    case SIOCGIFHWADDR:
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_hwaddr.sa_family =
+            netdev_is_loopback(d) ? ARPHRD_LOOPBACK : ARPHRD_ETHER;
+        memcpy(r.u.ifru_hwaddr.sa_data, d->mac, 6);
+        break;
+    default:
+        return -ENOTTY;
+    }
+    if (copy_to_user((void *)(uintptr_t)arg, &r, sizeof(r))) return -EFAULT;
+    return 0;
+}
+
+/* SIOCGIFCONF: fill the caller's buffer with one struct ifreq (name + IPv4
+ * addr) per interface, and report the byte count actually used. */
+static int sock_ioctl_ifconf(uint64_t arg)
+{
+    struct ifconf c;
+    if (copy_from_user(&c, (void *)(uintptr_t)arg, sizeof(c))) return -EFAULT;
+    struct ifreq *ureq = c.u.ifcu_req;
+    int cap   = (int)(c.ifc_len / (int)sizeof(struct ifreq));
+    int used  = 0;
+    for (int i = 0; ; i++) {
+        netdev_t *d = net_dev(i);
+        if (!d) break;
+        if (ureq) {                       /* NULL buffer → just size the request */
+            if (used >= cap) break;
+            struct ifreq r;
+            memset(&r, 0, sizeof(r));
+            int n = (int)strlen(d->name);
+            if (n > IFNAMSIZ - 1) n = IFNAMSIZ - 1;
+            memcpy(r.ifr_name, d->name, (size_t)n);
+            r.u.ifru_addr.sin_family = AF_INET;
+            r.u.ifru_addr.sin_addr   = htonl(d->ip);
+            if (copy_to_user(&ureq[used], &r, sizeof(r))) return -EFAULT;
+        }
+        used++;
+    }
+    c.ifc_len = used * (int)sizeof(struct ifreq);
+    if (copy_to_user((void *)(uintptr_t)arg, &c, sizeof(c))) return -EFAULT;
+    return 0;
+}
+
+/* SIOCGIFNAME: the name of the device with ifr_ifindex in the caller's
+ * namespace, ENODEV for none. glibc's if_indextoname and NetworkManager ask it
+ * before every ethtool call: without it NetworkManager took carrier
+ * detection as unsupported even with ETHTOOL_GLINK answered. */
+static int sock_ioctl_ifname(uint64_t arg)
+{
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    int idx = r.u.ifru_ifindex;
+    netdev_t *d = idx > 0 ? net_dev(idx - 1) : NULL;
+    if (!d) return -ENODEV;
+    memset(r.ifr_name, 0, IFNAMSIZ);
+    strncpy(r.ifr_name, d->name, IFNAMSIZ - 1);
+    return copy_to_user((void *)(uintptr_t)arg, &r, sizeof(r)) ? -EFAULT : 0;
+}
+
+/* SIOCETHTOOL. ETHTOOL_GLINK answers whether the device has a carrier, as
+ * every Linux driver does through ethtool_op_get_link. Network managers ask it
+ * to learn whether carrier detection works at all: when it fails they take
+ * the carrier as always on, so NetworkManager ran DHCP on an unassociated
+ * wlan0 and held the boot in NetworkManager-wait-online. A device without a
+ * carrier watcher always has a carrier. Commands a driver lacks get
+ * EOPNOTSUPP, Linux's answer, which libpcap takes as "not offered". */
+#define ETHTOOL_GLINK_ 0x0000000au
+static int sock_ioctl_ethtool(uint64_t arg)
+{
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    netdev_t *d = ifr_dev(&r);
+    if (!d) return -ENODEV;
+    uint32_t v[2];   /* struct ethtool_value: cmd, data */
+    if (copy_from_user(v, r.u.ifru_data, sizeof(uint32_t))) return -EFAULT;
+    if (v[0] != ETHTOOL_GLINK_) return -EOPNOTSUPP;
+    v[1] = (uint32_t)(d->link_up || !d->link_check);
+    return copy_to_user(r.u.ifru_data, v, sizeof(v)) ? -EFAULT : 0;
+}
+
+static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
+{
+    socket_t *s = (socket_t *)file->inode->priv;
+    if (!s) return -EBADF;
+    switch (cmd) {
+    case SIOCGIFADDR: case SIOCGIFNETMASK: case SIOCGIFFLAGS: case SIOCGIFBRDADDR:
+    case SIOCGIFMTU:  case SIOCGIFINDEX:   case SIOCGIFHWADDR:
+    case SIOCGIFTXQLEN: case SIOCSIFFLAGS:
+        return sock_ioctl_ifreq(cmd, arg);
+    case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU:
+    case SIOCSIFNAME:  case SIOCSIFHWADDR: case SIOCSIFTXQLEN:
+        return sock_ioctl_ifset(cmd, arg);
+    case SIOCGIFCONF:
+        return sock_ioctl_ifconf(arg);
+    case SIOCADDRT: case SIOCDELRT:
+        return sock_ioctl_rt(cmd, arg);
+    case SIOCGIFNAME:
+        return sock_ioctl_ifname(arg);
+    case 0x8946:   /* SIOCETHTOOL */
+        return sock_ioctl_ethtool(arg);
+    case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */
+        if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN) return -EINVAL;
+        int all = s->type == SOCK_STREAM || s->unix_seqpacket;
+        int navail = 0;
+        uint64_t f = spin_lock_irq(&s->recv_lock);
+        for (skb_t *skb = s->recv_head; skb; skb = skb->next) {
+            navail += skb->len;
+            if (!all) break;
+        }
+        spin_unlock_irq(&s->recv_lock, f);
+        return copy_to_user((void *)(uintptr_t)arg, &navail, sizeof(navail)) ? -14 : 0;
+    }
+    case SIOCOUTQ: case SIOCOUTQNSD: {
+        int n = 0;
+        if (s->domain == AF_UNIX) {
+            if (cmd == SIOCOUTQNSD) return -ENOTTY;
+            /* what this end sent that its peer has not read yet (Linux counts
+             * the send buffer it holds, which the reader frees) */
+            socket_t *peer = s->tcp_state == TCP_LISTEN ? NULL : s->unix_peer;
+            if (peer) {
+                uint64_t f = spin_lock_irq(&peer->recv_lock);
+                for (skb_t *skb = peer->recv_head; skb; skb = skb->next) n += skb->len;
+                spin_unlock_irq(&peer->recv_lock, f);
+            }
+        } else if (s->type == SOCK_STREAM && s->domain != AF_PACKET && s->domain != AF_NETLINK) {
+            /* TCP: sent and not acked (SIOCOUTQ); nothing waits unsent here */
+            if (s->tcp_state == TCP_LISTEN) return -EINVAL;
+            if (cmd == SIOCOUTQ && s->tcp_state != TCP_CLOSED &&
+                s->tcp_state != TCP_SYN_SENT && s->tcp_state != TCP_SYN_RECV)
+                n = (int)(s->snd_nxt - s->snd_una);
+        } else if (cmd == SIOCOUTQNSD) {
+            return -ENOTTY;
+        }
+        /* a datagram goes out at once: 0 */
+        return copy_to_user((void *)(uintptr_t)arg, &n, sizeof(n)) ? -14 : 0;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
+/* EPOLLET edges: a socket changes when someone notifies its key (data in, room
+ * out, a connection, a shutdown), not when anything else in the system does.
+ * One counter for both directions: Linux too reports the full mask on any
+ * wakeup of the socket. */
+static void sock_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
+{
+    socket_t *s = (socket_t *)f->inode->priv;
+    *in_gen = *out_gen = s ? __atomic_load_n(&s->poll_events, __ATOMIC_SEQ_CST) : 0;
+}
+
+/* mmap of a packet socket: its PACKET_RX_RING, a page at a time, each held by
+ * the mapping (munmap frees it, the ring's own goes with the socket) */
+static uint64_t sock_mmap_vfs(vfs_file_t *f, off_t off)
+{
+    socket_t *s = (socket_t *)f->inode->priv;
+    if (!s || s->domain != AF_PACKET || off < 0) return 0;
+    return packet_ring_mmap(s, (uint64_t)off);
+}
+
+static vfs_fops_t sock_fops = {
+    .poll_keyed = 1,
+    .mmap  = sock_mmap_vfs,
+    .mmap_cacheable = 1,
+    .poll_gens = sock_poll_gens,
+    .read  = sock_read_vfs,
+    .write = sock_write_vfs,
+    .close = sock_close_vfs,
+    .poll  = sock_poll_vfs,
+    .ioctl = sock_ioctl_vfs,
+};
+
+int vfs_file_is_socket(vfs_file_t *f)
+{
+    return f->inode && f->inode->fops == &sock_fops;
+}
+
+/* The errno for a fd that fd_to_sock refused */
+static long sock_fd_err(int fd)
+{
+    return fd_get(task_current()->fds, fd) ? -88 /* ENOTSOCK */ : -9;
+}
+
+/* Fill a user sockaddr: at most the caller's *klen bytes, and *klen becomes the
+ * full size, so a short buffer is not overrun and the caller sees truncation. */
+/* The caller's address, exactly addrlen bytes of it, into a zeroed kernel
+ * buffer (Linux move_addr_to_kernel). Nothing past addrlen is read: the user
+ * may end the address at the last byte of a page. */
+static long sock_addr_in(uint8_t ka[SOCK_ADDR_MAX], const void *uaddr, uint32_t addrlen)
+{
+    if (addrlen > SOCK_ADDR_MAX) return -EINVAL;
+    memset(ka, 0, SOCK_ADDR_MAX);
+    if (addrlen && copy_from_user(ka, uaddr, addrlen) != 0) return -EFAULT;
+    return 0;
+}
+
+static long sock_name_put(void *uaddr, const void *sa, uint32_t sz, uint32_t *klen)
+{
+    uint32_t n = *klen < sz ? *klen : sz;
+    *klen = sz;
+    return n && copy_to_user(uaddr, sa, n) != 0 ? -14 : 0;
+}
+
+/* The same for a user length pointer. */
+static long sock_name_put_u(void *uaddr, const void *sa, uint32_t sz, uint32_t *ulen)
+{
+    uint32_t l;
+    if (!ulen) return -EFAULT;
+    if (copy_from_user(&l, ulen, sizeof(l)) != 0) return -EFAULT;
+    if ((int)l < 0) return -EINVAL;
+    if (sock_name_put(uaddr, sa, sz, &l) != 0) return -EFAULT;
+    return copy_to_user(ulen, &l, sizeof(l)) ? -14 : 0;
+}
+
+static socket_t *fd_to_sock(int fd)
+{
+    process_t  *p = task_current();
+    vfs_file_t *f = fd_get(p->fds, fd);
+    if (!f || !f->inode || f->inode->fops != &sock_fops) return NULL;
+    return (socket_t *)f->inode->priv;
+}
+
+static int sock_to_fd(socket_t *s, int sflags)
+{
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    if (!in) return -ENOMEM;
+    memset(in, 0, sizeof(*in));
+    in->fops     = &sock_fops;
+    in->priv     = s;
+    in->refcount = 1;
+    /* fstat() of a socket says so (S_IFSOCK), with an inode number of its own */
+    static volatile uint32_t sock_ino = 0;
+    in->mode     = 0140000 | 0777;
+    in->nlink    = 1;
+    in->ino      = 0x50000000ULL + atomic_fetch_add32(&sock_ino, 1);
+
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { kfree(in); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    f->inode    = in;
+    f->refcount = 0;   /* fd_alloc takes the +1, like vfs_open; a single close() then frees */
+    if (sflags & SOCK_NONBLOCK) f->flags |= O_NONBLOCK;
+
+    process_t *p = task_current();
+    int fd = fd_alloc(p->fds, f);
+    if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -12 : fd; }
+    if (sflags & SOCK_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    return fd;
+}
+
+/* ── AF_UNIX path registry ───────────────────────────────── */
+/*
+ * Handles both filesystem paths (sun_path[0] != '\0') and abstract
+ * namespace sockets (sun_path[0] == '\0', name in sun_path[1..len-1]).
+ * pathlen is the number of bytes in path[] that identify the socket.
+ */
+
+static spinlock_t unix_reg_lock = SPINLOCK_INIT;
+
+/* The registry holds names, not inodes: nothing on the way to a socket would
+ * otherwise be asked. An abstract name has no way to be asked about. */
+/* connect: like open for writing, the socket file's mode decides who may
+ * talk to it (fs_permission, as for any file). No file there: the registry answers. */
+static int unix_may_connect(const char *kp)
+{
+    vfs_stat_t vs = {0};
+    if (vfs_stat(kp, &vs) != 0 || (vs.mode & 0170000) != 0140000) return 0;
+    fs_cred_t c;
+    fs_cred_task(task_current(), &c);
+    return fs_permission(&c, vs.mode, vs.uid, vs.gid, FS_MAY_WRITE);
+}
+
+static int unix_path_reachable(const sockaddr_un_t *su, int connecting)
+{
+    if (su->sun_path[0] == '\0') return 0;
+    size_t slen = 0;
+    while (slen < 107 && su->sun_path[slen]) slen++;
+    size_t n = 0;
+    fs_path_t *cwd = fs_cwd_get(task_current()->fs);
+    if (su->sun_path[0] != '/') n = strlen(cwd->s) + 1;
+    /* cwd may be up to PATH_MAX-1 long: the joined name must still fit kp */
+    char *kp = n + slen >= PATH_MAX ? NULL : kmalloc(PATH_MAX);
+    if (!kp) { fs_path_put(cwd); return n + slen >= PATH_MAX ? -36 : -12; }   /* ENAMETOOLONG */
+    if (n) {
+        memcpy(kp, cwd->s, n - 1);
+        kp[n - 1] = '/';
+    }
+    fs_path_put(cwd);
+    memcpy(kp + n, su->sun_path, slen);
+    kp[n + slen] = '\0';
+    int r = vfs_path_searchable(kp);
+    if (!r && connecting) {
+        /* no file by that name: ENOENT, as Linux's unix_find_bsd; refused is
+         * for a name that is there with nobody listening (asyncio tells the
+         * two apart: test_create_unix_connection_pathlike) */
+        vfs_stat_t vs = {0};
+        r = vfs_stat(kp, &vs) != 0 ? -ENOENT : unix_may_connect(kp);
+    }
+    kfree(kp);
+    return r;
+}
+
+/* A relative path names the same socket from any directory that resolves to
+ * it, so the registry keys it by the absolute path. Too long for the key: the
+ * name as given, as before. Fills sun_path, returns the key's length. */
+static int unix_path_key(sockaddr_un_t *su)
+{
+    int slen = 0;
+    while (slen < 107 && su->sun_path[slen]) slen++;
+    if (su->sun_path[0] != '/') {
+        fs_path_t *held = fs_cwd_get(task_current()->fs);
+        const char *cwd = held->s;
+        int n = (int)strlen(cwd);
+        int sep = n && cwd[n - 1] != '/';
+        if (n + sep + slen <= 107) {
+            memmove(su->sun_path + n + sep, su->sun_path, (size_t)slen);
+            memcpy(su->sun_path, cwd, (size_t)n);
+            if (sep) su->sun_path[n] = '/';
+            slen += n + sep;
+            su->sun_path[slen] = '\0';
+        }
+        fs_path_put(held);
+    }
+    return slen + 1;
+}
+
+/* What a lookup matches: a pathname socket by its file, as Linux's
+ * unix_find_bsd (the path may go through symlinks or another mount of the same
+ * directory); an abstract name, or a path whose file cannot be read, by bytes. */
+typedef struct { const char *path; int pathlen; uint32_t sdev; uint64_t ino; } unix_key_t;
+
+static unix_key_t unix_key(const char *path, int pathlen)
+{
+    unix_key_t k = { path, pathlen, 0, 0 };
+    vfs_stat_t vs = {0};
+    if (path[0] && vfs_stat(path, &vs) == 0 && (vs.mode & 0170000) == 0140000) {
+        k.sdev = vs.sdev;
+        k.ino = vs.ino;
+    }
+    return k;
+}
+
+/* Whose table holds a name: a pathname socket is a file, reached from any
+ * network namespace that sees the file, as Linux's unix_find_bsd; only an
+ * abstract name belongs to the namespace. Kept per namespace, a service with
+ * PrivateNetwork=yes could not reach /run/dbus/system_bus_socket: polkit,
+ * hostnamed and every unit so sandboxed failed (Casper, 12-19). */
+static net_namespace_t *unix_reg_ns(net_namespace_t *ns, const char *path)
+{
+    return path[0] ? &init_net_ns : ns;
+}
+
+static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
+{
+    ns = unix_reg_ns(ns, k->path);
+    unix_bind_t *unix_reg = ns->unix_reg;
+    for (int i = 0; i < ns->unix_reg_cap; i++) {
+        unix_bind_t *b = &unix_reg[i];
+        if (!b->sock || !b->pathlen) continue;
+        if (k->ino && b->ino) {
+            if (b->ino == k->ino && b->sdev == k->sdev) return b->sock;
+            continue;
+        }
+        if (b->pathlen == k->pathlen && memcmp(b->path, k->path, (size_t)k->pathlen) == 0)
+            return b->sock;
+    }
+    return NULL;
+}
+
+static socket_t *unix_reg_find(net_namespace_t *ns, const char *path, int pathlen)
+{
+    unix_key_t k = unix_key(path, pathlen);
+    uint64_t f = spin_lock_irq(&unix_reg_lock);
+    socket_t *found = unix_reg_find_locked(ns, &k);
+    spin_unlock_irq(&unix_reg_lock, f);
+    return found;
+}
+
+/* The socket a datagram name is bound to, held (sock_put); NULL with *err set:
+ * nobody there ECONNREFUSED; a stream or seqpacket socket EPROTOTYPE on a path,
+ * ECONNREFUSED on an abstract name (Linux looks those up by type). */
+static socket_t *unix_dgram_target(socket_t *s, const char *path, int pathlen, int *err)
+{
+    unix_key_t k = unix_key(path, pathlen);
+    uint64_t rf = spin_lock_irq(&unix_reg_lock);
+    socket_t *t = unix_reg_find_locked(s->net_ns, &k);
+    if (!t) *err = -ECONNREFUSED;
+    else if (t->type != SOCK_DGRAM || t->unix_seqpacket) { *err = path[0] ? -EPROTOTYPE : -ECONNREFUSED; t = NULL; }
+    else sock_hold(t);
+    spin_unlock_irq(&unix_reg_lock, rf);
+    return t;
+}
+
+/* A sockaddr_un's registry key: the abstract name's bytes, or the path made
+ * absolute; the path must be reachable (search permission, as connect). */
+static int unix_dgram_key(sockaddr_un_t *su, uint32_t addrlen, int *pathlen)
+{
+    if (addrlen <= sizeof(su->sun_family) || su->sun_family != AF_UNIX) return -EINVAL;
+    if (su->sun_path[0] == '\0') {
+        *pathlen = (int)addrlen - 2;
+        if (*pathlen > 108) return -EINVAL;
+    } else {
+        *pathlen = unix_path_key(su);
+    }
+    return unix_path_reachable(su, 1);
+}
+
+/* SCM_RIGHTS over a datagram sent by name: to msg_name, else the connect()ed
+ * name, else ENOTCONN. REaOS passed files only to a peer, so sendmsg with a
+ * name and rights was EPIPE (LTP sendmsg01 "rights passing"). */
+static int unix_scm_by_name(socket_t *s, const void *uname, uint32_t namelen, const uint8_t *kb, size_t len,
+                            void **files, int nf)
+{
+    sockaddr_un_t su;
+    const char *path = s->unix_dst;
+    int pathlen = s->unix_dst_len;
+    if (uname && namelen) {
+        memset(&su, 0, sizeof(su));
+        if (copy_from_user(&su, uname, namelen < sizeof(su) ? namelen : sizeof(su)) != 0) return -EFAULT;
+        int e = unix_dgram_key(&su, namelen, &pathlen);
+        if (e) return e;
+        path = su.sun_path;
+    } else if (!pathlen) {
+        return -ENOTCONN;
+    }
+    int err = 0;
+    socket_t *t = unix_dgram_target(s, path, pathlen, &err);
+    if (!t) return err;
+    int r = unix_send_scm_to(s, t, kb, (uint16_t)len, files, nf);
+    sock_put(t);
+    return r;
+}
+
+/* An AF_UNIX datagram by name, as Linux unix_dgram_sendmsg: to the address
+ * given (ka), else to the one connect() named, else ENOTCONN. REaOS took
+ * datagrams only between a socketpair or a listener's accepted pair, so a
+ * client could neither sendto() a bound socket nor connect() to one (LTP
+ * bind05: ECONNREFUSED; sd_notify, syslog clients). */
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind,
+                            const uint8_t *ka, uint32_t addrlen)
+{
+    sockaddr_un_t su;
+    const char *path = s->unix_dst;
+    int pathlen = s->unix_dst_len;
+    if (ka) {
+        memset(&su, 0, sizeof(su));
+        memcpy(&su, ka, addrlen < sizeof(su) ? addrlen : sizeof(su));
+        int e = unix_dgram_key(&su, addrlen, &pathlen);
+        if (e) return e;
+        path = su.sun_path;
+    } else if (!pathlen) {
+        return -ENOTCONN;
+    }
+    if (len > UNIX_DGRAM_MAX) return -EMSGSIZE;
+    uint8_t *kb = kmalloc(len ? len : 1);
+    if (!kb) return -ENOMEM;
+    if (len && copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
+    int err = 0;
+    socket_t *t = unix_dgram_target(s, path, pathlen, &err);
+    long r = err;
+    if (t) {
+        for (;;) {   /* its queue full: wait for room, as unix_send_wait */
+            poll_arm();   /* before the try: a close between them is not missed */
+            r = unix_send_to(s, t, kb, (uint16_t)len);
+            if (r != -11 || nonblock) break;
+            if (task_has_actionable_signal()) { r = -4; break; }
+            poll_block((uint64_t)-1);
+            /* The receiver may have gone while this waited, its queue never
+             * to drain (LTP sendmsg02's clients waited for ever). As Linux's
+             * restart: by name, look the name up again (a socket bound there
+             * since takes it, none is ECONNREFUSED); connect()ed, a peer gone
+             * is ECONNREFUSED. */
+            int e2 = 0;
+            socket_t *now = unix_dgram_target(s, path, pathlen, &e2);
+            if (now == t) { sock_put(now); continue; }
+            sock_put(t);
+            t = ka ? now : NULL;
+            if (!ka && now) sock_put(now);
+            if (!t) { r = ka ? e2 : -ECONNREFUSED; break; }
+        }
+        if (t) sock_put(t);
+    }
+    kfree(kb);
+    return r;
+}
+
+/* A free entry of ns's table, the table doubled when there is none (the new
+ * one allocated with the lock dropped, swapped in under it). -1 only when
+ * memory runs out. Caller holds unix_reg_lock, *f its flags. */
+static int unix_reg_slot_locked(net_namespace_t *ns, uint64_t *f)
+{
+    for (;;) {
+        for (int i = 0; i < ns->unix_reg_cap; i++)
+            if (!ns->unix_reg[i].sock) return i;
+        int cap = ns->unix_reg_cap;
+        spin_unlock_irq(&unix_reg_lock, *f);
+        unix_bind_t *bigger = kmalloc((size_t)cap * 2 * sizeof(unix_bind_t));
+        *f = spin_lock_irq(&unix_reg_lock);
+        if (!bigger) return -1;
+        if (ns->unix_reg_cap != cap) {   /* another bind grew it meanwhile */
+            spin_unlock_irq(&unix_reg_lock, *f);
+            kfree(bigger);
+            *f = spin_lock_irq(&unix_reg_lock);
+            continue;
+        }
+        memcpy(bigger, ns->unix_reg, (size_t)cap * sizeof(unix_bind_t));
+        memset(bigger + cap, 0, (size_t)cap * sizeof(unix_bind_t));
+        unix_bind_t *old = ns->unix_reg;
+        ns->unix_reg = bigger;
+        ns->unix_reg_cap = cap * 2;
+        if (old != init_unix_reg) {   /* the first namespace's first table is static */
+            spin_unlock_irq(&unix_reg_lock, *f);
+            kfree(old);
+            *f = spin_lock_irq(&unix_reg_lock);
+        }
+    }
+}
+
+static int unix_reg_add(const char *path, int pathlen, socket_t *s)
+{
+    net_namespace_t *ns = unix_reg_ns(s->net_ns, path);
+    unix_key_t k = unix_key(path, pathlen);   /* the socket file just made */
+    uint64_t f = spin_lock_irq(&unix_reg_lock);
+    int slot = unix_reg_slot_locked(ns, &f);
+    if (slot >= 0) {
+        unix_bind_t *b = &ns->unix_reg[slot];
+        memcpy(b->path, path, (size_t)pathlen);
+        b->pathlen = pathlen;
+        b->sock    = s;
+        b->sdev    = k.sdev;
+        b->ino     = k.ino;
+    }
+    spin_unlock_irq(&unix_reg_lock, f);
+    return slot >= 0 ? 0 : -12; /* ENOMEM: there is no limit, only memory */
+}
+
+/* Sockets registered under path keep their slot (their close frees it) but
+ * answer to no name any more. */
+static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
+{
+    ns = unix_reg_ns(ns, path);
+    uint64_t f = spin_lock_irq(&unix_reg_lock);
+    for (int i = 0; i < ns->unix_reg_cap; i++) {   /* by the name: their file is gone */
+        unix_bind_t *b = &ns->unix_reg[i];
+        if (b->sock && b->pathlen == pathlen && memcmp(b->path, path, (size_t)pathlen) == 0) {
+            b->pathlen = 0;
+            b->ino = 0;
+        }
+    }
+    spin_unlock_irq(&unix_reg_lock, f);
+}
+
+static void unix_reg_remove(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&unix_reg_lock);
+    /* its own namespace's table (an abstract name) or the shared one (a path) */
+    net_namespace_t *tabs[2] = { s->net_ns, &init_net_ns };
+    for (int t = 0; t < 2; t++) {
+        if (t && tabs[1] == tabs[0]) break;
+        unix_bind_t *unix_reg = tabs[t]->unix_reg;   /* under the lock: a bind may grow it */
+        for (int i = 0; i < tabs[t]->unix_reg_cap; i++) {
+            if (unix_reg[i].sock == s) {
+                unix_reg[i].sock    = NULL;
+                unix_reg[i].pathlen = 0;
+                unix_reg[i].ino     = 0;
+                spin_unlock_irq(&unix_reg_lock, f);
+                return;
+            }
+        }
+    }
+    spin_unlock_irq(&unix_reg_lock, f);
+}
+
+/* struct sockaddr_ll */
+typedef struct {
+    uint16_t sll_family, sll_protocol;
+    int32_t  sll_ifindex;
+    uint16_t sll_hatype;
+    uint8_t  sll_pkttype, sll_halen;
+    uint8_t  sll_addr[8];
+} sockaddr_ll_t;
+
+static netdev_t *packet_dev(socket_t *s, int ifindex)
+{
+    return ifindex > 0 ? net_dev_in(s->net_ns, ifindex - 1) : NULL;
+}
+
+/* PACKET_VNET_HDR on send (Linux packet_snd_vnet_parse): a struct
+ * virtio_net_hdr comes before the frame and is taken off. Offloads are not
+ * done here: a segmentation (gso_type) or a checksum asked of the kernel
+ * (flags) is EINVAL, as Linux 6.8 answers such a header on a plain frame. */
+typedef struct {
+    uint8_t  flags, gso_type;
+    uint16_t hdr_len, gso_size, csum_start, csum_offset;
+} __attribute__((packed)) vnet_hdr_t;
+
+static long packet_vnet_take(const void *buf, size_t len, int kind)
+{
+    vnet_hdr_t vh;
+    if (len < sizeof(vh)) return -EINVAL;
+    if (copy_from_buf(&vh, buf, sizeof(vh), kind) != 0) return -EFAULT;
+    if (vh.gso_type != 0 /* VIRTIO_NET_HDR_GSO_NONE */ || vh.flags) return -EINVAL;
+    return 0;
+}
+
+/* AF_PACKET send: SOCK_RAW passes a whole frame, SOCK_DGRAM gets an Ethernet
+ * header for sll_addr and sll_protocol. The interface is the address's or the
+ * bound one; a frame the device cannot carry is EMSGSIZE. */
+static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int kind)
+{
+    sockaddr_ll_t a;
+    memset(&a, 0, sizeof(a));
+    if (ka) {
+        if (alen < 12) return -EINVAL;
+        memcpy(&a, ka, alen < sizeof(a) ? alen : sizeof(a));
+        if (a.sll_family != AF_PACKET) return -EINVAL;
+    }
+    netdev_t *dev = packet_dev(s, a.sll_ifindex ? a.sll_ifindex : s->pk_ifindex);
+    if (!dev) return ka && a.sll_ifindex ? -ENODEV : -ENXIO;
+    size_t vlen = s->pk_vnet_hdr ? sizeof(vnet_hdr_t) : 0;
+    if (vlen) {
+        long vr = packet_vnet_take(buf, len, kind);
+        if (vr) return vr;
+        buf = (const uint8_t *)buf + vlen;
+        len -= vlen;
+    }
+    size_t hdr = s->type == SOCK_DGRAM ? 14 : 0;
+    if (s->type == SOCK_RAW && len < 14) return -EINVAL;
+    if (len + hdr > netdev_mtu(dev) + 14 || len + hdr > SKB_DATA_MAX) return -EMSGSIZE;
+    skb_t *skb;
+    if (s->type == SOCK_DGRAM) {
+        uint16_t proto = a.sll_protocol ? a.sll_protocol : s->pk_proto;
+        skb = eth_alloc(dev, a.sll_addr, ntohs(proto));
+        if (!skb) return -ENOMEM;
+        uint8_t *d = skb->data + skb->len;   /* after the header eth_alloc pushed */
+        if (copy_from_buf(d, buf, len, kind) != 0) { skb_free(skb); return -EFAULT; }
+        skb->len = (uint16_t)(skb->len + len);
+    } else {
+        skb = skb_alloc();
+        if (!skb) return -ENOMEM;
+        if (copy_from_buf(skb->data, buf, len, kind) != 0) { skb_free(skb); return -EFAULT; }
+        skb->len = (uint16_t)len;
+    }
+    int r = netdev_tx(dev, skb);
+    return r < 0 ? r : (long)(len + vlen);
+}
+
+/* An INET protocol this socket type carries (Linux inet_create): a stream is
+ * TCP, a datagram UDP or ICMP (ping), a raw socket names its protocol. */
+static int inet_proto_ok(int domain, int type, int proto)
+{
+    int icmp = domain == AF_INET ? 1 /* IPPROTO_ICMP */ : 58 /* IPPROTO_ICMPV6 */;
+    return type == SOCK_STREAM ? (proto == 0 || proto == 6 /* TCP */)
+         : type == SOCK_DGRAM  ? (proto == 0 || proto == 17 /* UDP */ || proto == icmp)
+         : proto > 0 && proto < 256;
+}
+
+/* An IPv4 address a socket may bind to, as Linux inet_bind with
+ * ip_nonlocal_bind off: any, loopback (127/8, even before lo has an address,
+ * as Linux), multicast, broadcast, or an address or subnet broadcast of a
+ * device in this namespace. REaOS took any (LTP bind01: a non-local address
+ * succeeded, EADDRNOTAVAIL is Linux's). */
+static int ipv4_bindable(uint32_t ip)
+{
+    if (ip == 0 || (ip >> 24) == 127 || (ip >> 28) == 0xE || ip == 0xFFFFFFFFu) return 1;
+    for (int i = 0; ; i++) {
+        netdev_t *d = net_dev(i);
+        if (!d) return 0;
+        if (d->ip && (d->ip == ip || (d->mask && (d->ip | ~d->mask) == ip))) return 1;
+    }
+}
+
+/* IPv6's: any, multicast, or an address a device of this namespace holds
+ * (::1 only while lo has it), as Linux inet6_bind's ipv6_chk_addr */
+static int ipv6_bindable(const in6_addr_t *a)
+{
+    return in6_is_unspec(a) || in6_is_mcast(a) || ipv6_addr_dev(current_net_ns(), a) != NULL;
+}
+
+static long sys_socket(int domain, int type, int proto)
+{
+    int sflags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
+    type &= SOCK_TYPE_MASK;
+    if (domain != AF_INET && domain != AF_INET6 && domain != AF_UNIX && domain != AF_NETLINK &&
+        domain != AF_PACKET)
+        return -EAFNOSUPPORT;
+    if (domain == AF_PACKET) {   /* every frame on the wire: CAP_NET_RAW, as Linux */
+        if (type != SOCK_RAW && type != SOCK_DGRAM) return -ESOCKTNOSUPPORT;
+        if (!net_cap_ok(CAP_NET_RAW)) return -EPERM;
+    }
+    /* AF_UNIX SOCK_SEQPACKET: kept as SOCK_DGRAM, which keeps boundaries, marked
+     * so listen, connect and accept treat it as a connection (socketpair did so
+     * already; socket() said EINVAL and the desktop's control socket fell back) */
+    int seqpacket = domain == AF_UNIX && type == 5 /* SOCK_SEQPACKET */;
+    if (seqpacket) type = SOCK_DGRAM;
+    if (type != SOCK_DGRAM && type != SOCK_STREAM && type != SOCK_RAW) return -EINVAL;
+    if (domain == AF_NETLINK) {
+        if (type == SOCK_STREAM) return -ESOCKTNOSUPPORT;
+        if (proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT && proto != 16 /* NETLINK_GENERIC */)
+            return -EPROTONOSUPPORT;
+    }
+    if (domain == AF_UNIX && type == SOCK_RAW) return -ESOCKTNOSUPPORT;
+    /* the protocol must be one this type carries, checked before any permission,
+     * as Linux inet_create: a stream is TCP, a datagram UDP or ICMP (ping), a raw
+     * socket names its protocol (0 is none). Anything else made a socket of the
+     * type's own protocol (LTP socket01: TCP dgram, UDP stream succeeded) */
+    if ((domain == AF_INET || domain == AF_INET6) && !inet_proto_ok(domain, type, proto)) return -EPROTONOSUPPORT;
+    /* a raw socket sees and forges traffic that is not the caller's: CAP_NET_RAW
+     * over this network namespace, as Linux, so root of a user namespace may in
+     * its own (LTP sendmsg03 via tst_setup_netns got EPERM) */
+    if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_RAW &&
+        !net_cap_ok(CAP_NET_RAW)) return -1;
+    socket_t *s = sock_alloc(domain, type, proto);
+    if (!s) return -ENOMEM;
+    if (domain == AF_PACKET) __atomic_fetch_add(&packet_socks, 1, __ATOMIC_RELAXED);   /* sock_put takes it back */
+    if (sock_own(s) != 0) { sock_free(s); return -ENOMEM; }
+    s->dev = net_default_dev();
+    s->unix_seqpacket = (uint8_t)seqpacket;
+    if (domain == AF_PACKET) s->pk_proto = (uint16_t)proto;   /* the ethertype, network order */
+    if (type == SOCK_RAW || domain == AF_NETLINK || domain == AF_PACKET) sock_register(s);
+    int fd = sock_to_fd(s, sflags);
+    if (fd < 0) { sock_free(s); return fd; }
+    return fd;
+}
+
+/* Is local_port already taken by another socket of the same family+type?
+ * SO_REUSEADDR (or SO_REUSEPORT on both ends) permits sharing it. */
+static int ip_port_taken(socket_t *self, int domain, int type, uint16_t port)
+{
+    if (port == 0) return 0;
+    int taken = 0;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap; i++) {
+        socket_t *o = gsock[i];
+        if (!o || o == self) continue;
+        if (o->net_ns != self->net_ns) continue;
+        if (o->domain != domain || o->type != type) continue;
+        if (o->local_port != port) continue;
+        if (o->orphan) continue;   /* the last of a closed connection holds nothing */
+        /* both opted in: sharing allowed, except that SO_REUSEADDR does not
+         * reach a listening TCP socket (Linux inet_csk_bind_conflict): a
+         * second server on a port being served is EADDRINUSE, not a silent
+         * second listener (asyncio's test_create_server_addr_in_use) */
+        if (self->so_reuseaddr && o->so_reuseaddr &&
+            !(type == SOCK_STREAM && o->tcp_state == TCP_LISTEN))
+            continue;
+        if (self->so_reuseport && o->so_reuseport)
+            continue;
+        taken = 1;
+        break;
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    return taken;
+}
+
+
+/* A free ephemeral port for s (bind to port 0, listen() on a socket never
+ * bound): the next one no other socket of this family and type holds, as
+ * Linux's inet_csk_get_port picks one, not merely the next number. 0: none. */
+static uint16_t free_port(socket_t *s, int domain)
+{
+    for (int i = 0; i < 65536 - 49152; i++) {
+        uint16_t p = alloc_port();
+        if (!ip_port_taken(s, domain, s->type, p)) return p;
+    }
+    return 0;
+}
+
+static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
+{
+    (void)addrlen;
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+
+    if (s->domain == AF_NETLINK) {
+        sockaddr_nl_t a;
+        if (addrlen < sizeof(a)) return -EINVAL;
+        if (copy_from_user(&a, uaddr, sizeof(a)) != 0) return -EFAULT;
+        if (a.nl_family != AF_NETLINK) return -EINVAL;
+        return netlink_bind(s, a.nl_pid, a.nl_groups);
+    }
+
+    if (s->domain == AF_PACKET) {   /* sockaddr_ll: the interface and the ethertype */
+        sockaddr_ll_t a;
+        memset(&a, 0, sizeof(a));
+        if (addrlen < 12) return -EINVAL;
+        if (copy_from_user(&a, uaddr, addrlen < sizeof(a) ? addrlen : sizeof(a)) != 0) return -EFAULT;
+        if (a.sll_family != AF_PACKET) return -EINVAL;
+        if (a.sll_ifindex && !packet_dev(s, a.sll_ifindex)) return -ENODEV;
+        s->pk_ifindex = a.sll_ifindex;
+        if (a.sll_protocol) s->pk_proto = a.sll_protocol;
+        return 0;
+    }
+
+    uint16_t family = 0;
+    if (addrlen < sizeof(family)) return -EINVAL;
+    if (copy_from_user(&family, uaddr, sizeof(family)) != 0) return -EFAULT;
+    /* the two branches below store into different halves of socket_t */
+    if ((family == AF_UNIX) != (s->domain == AF_UNIX)) return -EAFNOSUPPORT;
+    if (family == AF_INET6 && s->domain != AF_INET6) return -EAFNOSUPPORT;
+
+    if (family == AF_UNIX) {
+        sockaddr_un_t su;
+        memset(&su, 0, sizeof(su));   /* a short addrlen leaves the rest as stack bytes */
+        uint32_t copylen = addrlen < sizeof(su) ? addrlen : sizeof(su);
+        if (copy_from_user(&su, uaddr, copylen) != 0) return -EFAULT;
+        /* a second bind would leave the first registry slot behind at close,
+         * pointing at the freed socket */
+        if (s->unix_path_len > 0) return -EINVAL;
+        int pathlen;
+        if (su.sun_path[0] == '\0') {
+            /* abstract namespace: name is sun_path[0..addrlen-3], includes \0 */
+            pathlen = (int)addrlen - 2;
+            if (pathlen <= 0 || pathlen > 108) return -EINVAL;   /* all of sun_path */
+        } else {
+            /* filesystem path: use strlen+1 (null terminator included) */
+            pathlen = unix_path_key(&su);
+        }
+        int pr = unix_path_reachable(&su, 0);
+        if (pr) return pr;
+        int made = su.sun_path[0] == '/';
+        if (!made && unix_reg_find(s->net_ns, su.sun_path, pathlen)) return -EADDRINUSE;
+        /* The name is a file, as on Linux, and making it is the bind's
+         * permission check: no bind takes over an existing name (also not one
+         * a closed socket left: EADDRINUSE until it is unlinked) or puts one
+         * where the caller may not create a file (EACCES, ENOENT, EROFS). */
+        if (made) {
+            int mr = vfs_mknod(su.sun_path, 0140000 /* S_IFSOCK */ | (0777 & ~fs_umask_of((struct process *)task_current())), 0);
+            if (mr == -EEXIST) return -EADDRINUSE;
+            if (mr) return mr;
+        }
+        memcpy(s->unix_path, su.sun_path, (size_t)pathlen);
+        s->unix_path_len = pathlen;
+        /* The file is new, so a socket still registered under this path lost
+         * its name when that file was unlinked: it no longer answers to it. */
+        if (made) unix_reg_unname(s->net_ns, su.sun_path, pathlen);
+        int r = unix_reg_add(s->unix_path, pathlen, s);
+        if (r) {
+            s->unix_path_len = 0;
+            if (made) vfs_unlink(su.sun_path);
+        }
+        return r;
+    }
+
+    if (s->local_port) return -EINVAL;   /* already bound */
+    if (family == AF_INET6) {
+        sockaddr_in6_t sa6;
+        if (addrlen < sizeof(sa6)) return -EINVAL;
+        if (copy_from_user(&sa6, uaddr, sizeof(sa6)) != 0) return -EFAULT;
+        uint16_t port = ntohs(sa6.sin6_port);
+        uint32_t v4;
+        if (in6_v4mapped(&sa6.sin6_addr, &v4)) {        /* an IPv4 address after all */
+            if (s->v6only) return -EADDRNOTAVAIL;
+            if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+            s->port_locked = port != 0;   /* a port asked for stays through a disconnect */
+            if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
+            if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
+            s->domain     = AF_INET;
+            s->v4mapped   = 1;
+            s->local_ip   = v4;
+            s->local_port = port;
+            sock_register(s);
+            return 0;
+        }
+        if (!s->ip_freebind && !ipv6_bindable(&sa6.sin6_addr)) return -EADDRNOTAVAIL;
+        if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+        s->port_locked = port != 0;
+        if (!port && !(port = free_port(s, AF_INET6))) return -EADDRINUSE;   /* then listen() and getsockname() have one */
+        if (ip_port_taken(s, AF_INET6, s->type, port)) return -EADDRINUSE;
+        s->local_ip6  = sa6.sin6_addr;
+        s->local_port = port;
+        sock_register(s);
+        return 0;
+    }
+
+    sockaddr_in_t sa;
+    if (addrlen < sizeof(sa)) return -EINVAL;
+    if (copy_from_user(&sa, uaddr, sizeof(sa)) != 0) return -EFAULT;
+    if (!s->ip_freebind && !ipv4_bindable(ntohl(sa.sin_addr))) return -EADDRNOTAVAIL;   /* first, as Linux */
+    uint16_t port = ntohs(sa.sin_port);
+    if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+    s->port_locked = port != 0;
+    if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
+    if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
+    s->local_ip   = ntohl(sa.sin_addr);
+    s->local_port = port;
+    sock_register(s);
+    return 0;
+}
+
+/* connect() on a netlink socket: only the kernel (pid 0) can be the peer. */
+static long connect_netlink(socket_t *s, const void *uaddr, uint32_t addrlen)
+{
+    sockaddr_nl_t a;
+    if (addrlen < sizeof(a)) return -EINVAL;
+    if (copy_from_user(&a, uaddr, sizeof(a)) != 0) return -EFAULT;
+    if (a.nl_family != AF_NETLINK) return -EINVAL;
+    if (a.nl_pid) return -ECONNREFUSED;
+    if (a.nl_groups) return -EOPNOTSUPP;
+    return netlink_bind(s, 0, s->nl_groups);
+}
+
+/* The caller's credentials as its AF_UNIX peer will see them, taken now
+ * (Linux's init_peercred): connect, listen and socketpair keep them, and they
+ * do not follow later setuid or setgroups calls. */
+_Static_assert(sizeof(((process_t *)0)->groups) / sizeof(((process_t *)0)->groups[0]) == SOCK_CRED_NGROUPS,
+               "sock_cred_t holds every supplementary group");
+static void unix_cred_take(sock_cred_t *c)
+{
+    process_t *me = task_current();
+    c->pid  = (int32_t)me->tgid;
+    c->uid  = me->euid;
+    c->gid  = me->egid;
+    c->tick = kernel_ticks;
+    int n = me->ngroups < 0 ? 0 : me->ngroups > SOCK_CRED_NGROUPS ? SOCK_CRED_NGROUPS : me->ngroups;
+    c->ngroups = (uint8_t)n;
+    for (int i = 0; i < n; i++) c->groups[i] = me->groups[i];
+}
+
+/* connect() on a unix socket: make the server-side peer and queue it on the listener. */
+static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int nonblock)
+{
+    sockaddr_un_t su;
+    memset(&su, 0, sizeof(su));   /* a short addrlen leaves the rest as stack bytes */
+    uint32_t copylen = addrlen < sizeof(su) ? addrlen : sizeof(su);
+    if (copy_from_user(&su, uaddr, copylen) != 0) return -EFAULT;
+    /* a replaced peer would keep pointing here after this socket is freed */
+    if (s->unix_peer) return -EISCONN;
+    if (s->tcp_state == TCP_LISTEN) return -EINVAL;
+    int pathlen;
+    if (su.sun_path[0] == '\0') {
+        pathlen = (int)addrlen - 2;
+        if (pathlen <= 0 || pathlen > 108) return -EINVAL;   /* all of sun_path */
+    } else {
+        pathlen = unix_path_key(&su);
+    }
+    int pr = unix_path_reachable(&su, 1);
+    if (pr) return pr;
+    if (s->type == SOCK_DGRAM && !s->unix_seqpacket) {   /* by name: only where send() goes, as Linux */
+        int err = 0;
+        socket_t *t = unix_dgram_target(s, su.sun_path, pathlen, &err);
+        if (!t) return err;
+        sock_put(t);
+        memcpy(s->unix_dst, su.sun_path, (size_t)pathlen);
+        s->unix_dst_len = (uint8_t)pathlen;
+        return 0;
+    }
+
+    /* allocate server-side peer socket */
+    socket_t *peer = sock_alloc(AF_UNIX, s->type, 0);
+    if (!peer) return -ENOMEM;
+    if (sock_own(peer) != 0) { sock_free(peer); return -ENOMEM; }
+
+    /* The listener stays valid only while the registry lock is held: its
+     * close unregisters under this lock before freeing it. */
+    unix_key_t lk = unix_key(su.sun_path, pathlen);
+    uint64_t rf;
+    socket_t *ls;
+    for (;;) {
+        rf = spin_lock_irq(&unix_reg_lock);
+        ls = unix_reg_find_locked(s->net_ns, &lk);
+        if (!ls || ls->tcp_state != TCP_LISTEN) {
+            spin_unlock_irq(&unix_reg_lock, rf);
+            sock_free(peer);
+            return -ECONNREFUSED;
+        }
+        if (ls->type != s->type || ls->unix_seqpacket != s->unix_seqpacket) {   /* Linux: EPROTOTYPE */
+            spin_unlock_irq(&unix_reg_lock, rf);
+            sock_free(peer);
+            return -EPROTOTYPE;
+        }
+        if (!sock_acceptq_full(ls)) break;
+        /* A full queue, as Linux unix_stream_connect: EAGAIN without blocking,
+         * else wait for an accept() to make room (it wakes accept_wq), held so
+         * the listener outlives the wait, and look it up again after. */
+        sock_hold(ls);
+        spin_unlock_irq(&unix_reg_lock, rf);
+        if (nonblock) { sock_put(ls); sock_free(peer); return -EAGAIN; }
+        uint64_t qf = spin_lock_irq(&ls->recv_lock);
+        if (sock_acceptq_full(ls) && ls->tcp_state == TCP_LISTEN)
+            sleep_on_locked(&ls->accept_wq, &ls->recv_lock, qf);   /* drops recv_lock */
+        else
+            spin_unlock_irq(&ls->recv_lock, qf);
+        sock_put(ls);
+        if (task_has_actionable_signal()) { sock_free(peer); return -EINTR; }
+    }
+    peer->unix_seqpacket = s->unix_seqpacket;
+    peer->unix_peer = s;
+    s->unix_peer    = peer;
+    /* SO_PEERCRED both ways: the server side sees us, we see the listener */
+    peer->pc_set = 1; unix_cred_take(&peer->pc);
+    s->pc_set = 1;    s->pc = ls->own;
+    peer->tcp_state = TCP_ESTABLISHED;
+    s->tcp_state    = TCP_ESTABLISHED;
+
+    /* enqueue peer onto listener's accept queue */
+    uint64_t f = spin_lock_irq(&ls->recv_lock);
+    sock_acceptq_add_locked(ls, peer);
+    spin_unlock_irq(&ls->recv_lock, f);
+    spin_unlock_irq(&unix_reg_lock, rf);
+    wake_up(&ls->accept_wq);
+    return 0;
+}
+
+/* Store the peer address (IPv4, IPv6 or v4-mapped IPv6) in the socket.
+ * ka is the kernel copy (sock_addr_in), zero past addrlen. */
+static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, uint16_t family)
+{
+    uint32_t mapped4 = 0;
+    int is_mapped = 0;
+    if (addrlen < (family == AF_INET6 ? SIN6_LEN_RFC2133 : sizeof(sockaddr_in_t))) return -EINVAL;
+    if (family == AF_INET6 && (s->type == SOCK_STREAM || s->type == SOCK_DGRAM) && s->proto != IPPROTO_ICMPV6) {
+        sockaddr_in6_t m6;
+        memcpy(&m6, ka, sizeof(m6));
+        is_mapped = in6_v4mapped(&m6.sin6_addr, &mapped4);
+        if (is_mapped && s->v6only) return -ENETUNREACH;
+        if (is_mapped) {                                /* go on as IPv4 */
+            uint32_t bound4 = 0;
+            if (s->domain == AF_INET6 && s->local_port && !in6_v4mapped(&s->local_ip6, &bound4))
+                bound4 = 0;                             /* bound to "::": any address */
+            if (s->domain == AF_INET6) s->local_ip = bound4;
+            s->domain      = AF_INET;
+            s->v4mapped    = 1;
+            s->remote_ip   = mapped4;
+            s->remote_port = ntohs(m6.sin6_port);
+        }
+    }
+    if (is_mapped) {
+        /* addresses set above */
+    } else if (family == AF_INET6) {
+        sockaddr_in6_t sa6;
+        memcpy(&sa6, ka, sizeof(sa6));
+        s->remote_ip6  = sa6.sin6_addr;
+        {   /* "::" as a destination is this host (::1), as Linux */
+            static const uint8_t zero[16];
+            if (!memcmp(&s->remote_ip6, zero, 16)) ((uint8_t *)&s->remote_ip6)[15] = 1;
+        }
+        s->remote_port = ntohs(sa6.sin6_port);
+        if (s->type == SOCK_DGRAM) {
+            /* getaddrinfo probes a source address this way: no route means no such
+             * source, not a socket that claims to be somewhere */
+            netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+            in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
+            if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
+            if (!ipv6_reachable(d6, &s->remote_ip6)) return -ENETUNREACH;
+            s->local_ip6 = src;
+        }
+    } else {
+        sockaddr_in_t sa;
+        memcpy(&sa, ka, sizeof(sa));
+        s->remote_ip   = ntohl(sa.sin_addr);
+        /* the wildcard as a destination is this host, as Linux (ip_route_connect):
+         * a connect to a listener's getsockname 0.0.0.0 hung (LTP connect01) */
+        if (!s->remote_ip) s->remote_ip = 0x7f000001;
+        s->remote_port = ntohs(sa.sin_port);
+        if (s->domain == AF_INET && s->type == SOCK_DGRAM) {
+            /* the route's device names the source getsockname reports */
+            netdev_t *d = sock_route4(s, s->remote_ip);
+            if (net_unreachable4(d, s->remote_ip)) return -ENETUNREACH;
+            s->dev = d;
+        }
+        if (s->domain == AF_INET6 && s->type == SOCK_DGRAM) {
+            /* getaddrinfo keeps one socket for both families, then asserts that the
+             * source of an IPv4 peer reads back as ::ffff:a.b.c.d */
+            netdev_t *d = sock_route4(s, s->remote_ip);
+            uint32_t ip = htonl(d ? d->ip : 0);
+            uint8_t *b = (uint8_t *)&s->local_ip6;
+            memset(b, 0, 10);
+            b[10] = b[11] = 0xff;
+            memcpy(b + 12, &ip, 4);
+        }
+    }
+    return 0;
+}
+
+    /* block until ESTABLISHED or RST — event-driven: tcp_input updates tcp_state
+     * then wakes connect_waiter under recv_lock, so registering + re-checking
+     * under the same lock is atomic against the waker (no lost wakeup, no poll). */
+static long connect_tcp_wait(socket_t *s)
+{
+    /* SO_SNDTIMEO bounds a blocking connect, as Linux's sk_sndtimeo: past it the
+     * attempt goes on and connect says EINPROGRESS */
+    uint64_t deadline = s->snd_timeo ? kernel_ticks + s->snd_timeo : 0;
+    uint64_t cf = spin_lock_irq(&s->recv_lock);
+    while (s->tcp_state == TCP_SYN_SENT) {
+        if (deadline && kernel_ticks >= deadline) {
+            spin_unlock_irq(&s->recv_lock, cf);
+            s->connect_inprog = 1;
+            return -EINPROGRESS;
+        }
+        s->connect_waiter = task_current();
+        if (deadline) { task_current()->wake_deadline = deadline; sched_note_wake_deadline(deadline); }
+        task_sleep_unlock(&s->recv_lock, cf);
+        task_current()->wake_deadline = 0;
+        if (task_has_actionable_signal()) {
+            cf = spin_lock_irq(&s->recv_lock);
+            s->connect_waiter = NULL;
+            spin_unlock_irq(&s->recv_lock, cf);
+            return -EINTR;
+        }
+        cf = spin_lock_irq(&s->recv_lock);
+    }
+    spin_unlock_irq(&s->recv_lock, cf);
+    if (s->tcp_state != TCP_CLOSED) return 0;   /* a quick peer may have closed already */
+    long e = s->so_error ? s->so_error : 111;   /* ECONNREFUSED */
+    s->so_error = 0;
+    return -e;
+}
+
+static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
+{
+    process_t  *cp = task_current();
+    vfs_file_t *cfile = fd_get(cp->fds, fd);
+    if (!cfile) return -EBADF;
+    if (!cfile->inode || cfile->inode->fops != &sock_fops) return -ENOTSOCK;
+    socket_t *s = (socket_t *)cfile->inode->priv;
+    int nonblock = (cfile->flags & O_NONBLOCK) ? 1 : 0;
+
+    uint8_t ka[SOCK_ADDR_MAX];
+    uint16_t family = 0;
+    long ar = sock_addr_in(ka, uaddr, addrlen);
+    if (ar) return ar;
+    if (addrlen < sizeof(family)) return -EINVAL;
+    memcpy(&family, ka, sizeof(family));
+
+    if (s->domain == AF_NETLINK)
+        return connect_netlink(s, uaddr, addrlen);
+    /* Linux __inet_stream_connect, before the address is looked at: a TCP
+     * socket that is not closed is connected or on its way (EISCONN), one
+     * still handshaking says EALREADY, and the first connect after a
+     * nonblocking one went through says 0. REaOS took the new address over the
+     * connected socket's peer and waited on a handshake that never came
+     * (LTP connect01 timed out on a connected socket whose peer had closed). */
+    /* AF_UNSPEC on TCP disconnects, whatever the state (Linux checks it first) */
+    if (family == 0 && s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6))
+        return tcp_disconnect(s);
+    if (s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6) &&
+        s->tcp_state != TCP_CLOSED) {
+        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return -EALREADY;
+        if (s->connect_inprog && s->tcp_state == TCP_ESTABLISHED) { s->connect_inprog = 0; return 0; }
+        return -EISCONN;
+    }
+    /* the two branches below store into different halves of socket_t */
+    if ((family == AF_UNIX) != (s->domain == AF_UNIX)) return -EAFNOSUPPORT;
+    if (family == AF_INET6 && s->domain != AF_INET6) return -EAFNOSUPPORT;
+    /* Linux tcp_v4_connect/ip4_datagram_connect and tcp_v6_connect: an inet
+     * socket takes its own family (AF_UNSPEC, 0, disconnects); UDPv6 also
+     * takes AF_INET. REaOS read any family as an IPv4 address and a TCP socket
+     * then waited on a SYN to nowhere (LTP connect01, family 47). */
+    if ((s->domain == AF_INET || s->domain == AF_INET6) && family != 0 && family != s->domain &&
+        !(s->domain == AF_INET6 && s->type == SOCK_DGRAM && family == AF_INET))
+        return -EAFNOSUPPORT;
+
+    if (family == AF_UNIX)
+        return connect_unix(s, uaddr, addrlen, nonblock);
+
+    long pr = connect_set_peer(s, ka, addrlen, family);
+    if (pr) return pr;
+    /* a datagram socket takes its port now, as Linux's inet_dgram_connect
+     * autobinds: getsockname after connect named port 0 while the first send
+     * went out from another */
+    if (s->type == SOCK_DGRAM)
+        return (s->local_port || (s->local_port = free_port(s, s->domain))) ? 0 : -EAGAIN;
+    if (s->type != SOCK_STREAM) return -ENOSYS;
+    if (!s->dev) return -ENETUNREACH;   /* no network device to reach the peer */
+    /* a namespace with only loopback has no way to this peer; the SYN would loop
+     * back to nobody and connect would sleep forever */
+    if (s->domain == AF_INET && net_unreachable4(sock_route4(s, s->remote_ip), s->remote_ip))
+        return -ENETUNREACH;
+    /* fail fast on an unreachable IPv6 peer (no on-link prefix, no router) so an
+     * AF_UNSPEC client falls back to IPv4 instead of blocking on a dropped SYN */
+    if (s->domain == AF_INET6) {
+        netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+        in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
+        if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
+        if (!ipv6_reachable(d6, &s->remote_ip6)) {
+            /* nonblocking: report the failure through SO_ERROR/poll like Linux,
+             * so a client iterating addrinfo (libfetch) moves on to the next
+             * address instead of mistaking a stale POLLOUT for success. */
+            if (nonblock) { s->so_error = 113; s->connect_inprog = 1; return -EINPROGRESS; }
+            return -EHOSTUNREACH;
+        }
+    }
+
+    int rc = tcp_connect(s);
+    if (rc < 0) return rc;
+
+    /* nonblocking connect: the SYN is out — return EINPROGRESS at once. The
+     * result surfaces later via poll(POLLOUT) + getsockopt(SO_ERROR), exactly
+     * as on Linux; tcp_input records it in so_error when the handshake settles. */
+    if (nonblock) { s->connect_inprog = 1; s->so_error = 0; return -EINPROGRESS; }
+
+    return connect_tcp_wait(s);
+}
+
+/* a datagram to ::ffff:a.b.c.d from an IPv6 socket on "::" is IPv4 */
+static long sendto_v4mapped(socket_t *s, const uint8_t *ka)
+{
+    sockaddr_in6_t m6;
+    uint32_t v4;
+    static const in6_addr_t any6;
+    memcpy(&m6, ka, sizeof(m6));
+    if (m6.sin6_family == AF_INET6 && in6_v4mapped(&m6.sin6_addr, &v4)) {
+        if (s->v6only || memcmp(&s->local_ip6, &any6, sizeof(any6)) != 0) return -ENETUNREACH;
+        s->domain = AF_INET;
+        s->v4mapped = 1;
+        s->local_ip = 0;
+    }
+    return 0;
+}
+
+/* The device of the namespace with this interface index, or NULL. */
+static netdev_t *net_dev_by_index(int idx)
+{
+    netdev_t *d;
+    for (int i = 0; idx > 0 && (d = net_dev(i)); i++)
+        if (net_ifindex(d) == idx) return d;
+    return NULL;
+}
+
+/* Where an IPv6 datagram of s to dst leaves, as Linux's raw and datagram
+ * sends choose: a link-local or multicast destination's scope id names the
+ * link, else the bound device, else for a group IPV6_MULTICAST_IF, else the
+ * route. NULL: the scope id names no interface. */
+static netdev_t *sock_dev6(socket_t *s, const in6_addr_t *dst, uint32_t scope)
+{
+    if (scope && (in6_is_ll(dst) || in6_is_mcast(dst))) return net_dev_by_index((int)scope);
+    if (!s->bound_dev && in6_is_mcast(dst) && s->ip6_mcast_if) {
+        netdev_t *d = net_dev_by_index(s->ip6_mcast_if);
+        if (d) return d;
+    }
+    return net_route_dev6(dst, s->bound_dev);
+}
+
+/* The hop limit a socket's IPv6 datagram leaves with: its IPV6_MULTICAST_HOPS
+ * or IPV6_UNICAST_HOPS when set, else Linux's defaults, 1 to a group and the
+ * device's hop_limit to one address. A router solicitation needs 255 (RFC
+ * 4861), and router discovery (libndp) sets it so. */
+static int sock_hops6(const socket_t *s, const netdev_t *dev, const in6_addr_t *dst)
+{
+    if (in6_is_mcast(dst)) return s->ip6_mhops ? s->ip6_mhops - 1 : 1;
+    return s->ip6_uhops ? s->ip6_uhops - 1 : dev->ip6_cnf.hop_limit;
+}
+
+/* ICMPv6 echo and friends: checksum the user's message and send it, waiting
+ * up to ~1 s for the neighbour to resolve. */
+static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, netdev_t *txdev)
+{
+    long rr;
+    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMPv6: single skb */
+    in6_addr_t src6  = ipv6_src_for(txdev, &dst6);
+    icmp6_hdr_t *ih = (icmp6_hdr_t *)kb;
+    ih->checksum = 0;
+    ih->checksum = ipv6_pseudo_cksum(&src6, &dst6, IP6_NH_ICMPV6,
+                                     kb, (uint16_t)len);
+    /* time-based resolve: a fresh neighbour's NS→NA round-trip takes real
+     * milliseconds (on the wire, not just loopback), so spin net_poll
+     * against a wall-clock deadline rather than a fixed iteration count —
+     * a tight 64-spin finishes in microseconds, long before the NA. */
+    uint64_t deadline = mono_ns() + 1000000000ULL;   /* ~1s, IRQ-independent */
+    rr = -113;   /* EHOSTUNREACH if the neighbour never answers */
+    do {
+        skb_t *skb = skb_alloc();
+        if (!skb) { rr = -12; break; }
+        memcpy(skb->data, kb, len);
+        skb->len = (uint16_t)len;
+        int rc = ipv6_tx_opt(txdev, skb, &dst6, IP6_NH_ICMPV6, sock_hops6(s, txdev, &dst6), !s->ip6_mloop_off);
+        if (rc >= 0) { rr = (long)len; break; }
+        if (rc != -1) { rr = rc; break; }
+        net_poll();   /* drain RX — the NDP NA may arrive */
+    } while (mono_ns() < deadline);
+    return rr;
+}
+
+/* UDP over IPv6 through txdev, retried while neighbour discovery runs. It
+ * leaves with the socket's hop limit and multicast loop, as Linux's
+ * udpv6_sendmsg. */
+static long sendto_udp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, uint16_t dst_port6,
+                        netdev_t *txdev)
+{
+    long rr = -38;
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
+    sock_register(s);
+    for (int attempt = 0; attempt < 64; attempt++) {
+        int rc = udp6_tx(txdev, &dst6, s->local_port, dst_port6, kb, (uint16_t)len,
+                         sock_hops6(s, txdev, &dst6), !s->ip6_mloop_off);
+        if (rc >= 0) { rr = (long)len; break; }
+        if (rc != -1) { rr = rc; break; }
+        net_poll();   /* NDP resolution (later phase) */
+    }
+    return rr;
+}
+
+/* IPv6 raw (ping6): kernel fills in the ICMPv6 checksum, then ipv6_tx.
+ * ka: kernel copy of the destination (at least SIN6_LEN_RFC2133), or NULL. */
+static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t *ka, int kind)
+{
+    in6_addr_t dst6;
+    uint16_t   dst_port6;
+    uint32_t   scope = 0;
+    if (ka) {
+        sockaddr_in6_t sa6;
+        memcpy(&sa6, ka, sizeof(sa6));
+        dst6      = sa6.sin6_addr;
+        dst_port6 = ntohs(sa6.sin6_port);
+        scope     = sa6.sin6_scope_id;
+    } else {
+        dst6      = s->remote_ip6;
+        dst_port6 = s->remote_port;
+    }
+    /* UDP datagrams up to the IPv6 max (65487) are fragmented by ipv6_tx;
+     * the ICMPv6 path below copies into one skb and clamps separately. */
+    if (len > 65487) len = 65487;
+    uint8_t *kb = kmalloc(len);
+    if (!kb) return -ENOMEM;
+    if (copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
+    /* fail fast if the destination has no route, rather than spinning the
+     * resolve loop and returning a misleading ENOSYS */
+    int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
+    netdev_t *txdev = sock_dev6(s, &dst6, scope);
+    if (!txdev) { kfree(kb); return -ENODEV; }
+    if (!ipv6_reachable(txdev, &dst6)) { kfree(kb); return -EHOSTUNREACH; }
+
+    long rr = -38;
+    /* ICMPv6 over SOCK_RAW *or* SOCK_DGRAM (Linux "ping socket": unprivileged
+     * ping uses socket(AF_INET6,SOCK_DGRAM,IPPROTO_ICMPV6)). Both carry a
+     * user-built ICMPv6 message; the kernel just checksums and ships it. */
+    if (icmp && len >= sizeof(icmp6_hdr_t)) {
+        rr = sendto_icmp6(s, kb, len, dst6, txdev);
+    } else if (s->type == SOCK_DGRAM) {
+        rr = sendto_udp6(s, kb, len, dst6, dst_port6, txdev);
+    }
+    kfree(kb);
+    return rr;
+}
+
+/* UDP over IPv4, retried for up to ~1 s while ARP resolves the next hop. */
+static long sendto_udp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip, uint16_t dst_port)
+{
+    long r;
+    /* an unbound socket needs a source port and a delivery registration, or
+     * the peer's reply lands on port 0 and matches nothing */
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
+    sock_register(s);
+    /* first send to an unresolved peer triggers ARP and is dropped; poll RX
+     * for the reply and retry so the datagram actually goes out */
+    netdev_t *txdev = sock_route4(s, dst_ip);
+    if (net_unreachable4(txdev, dst_ip)) return -ENETUNREACH;
+    /* the first send to an unresolved next-hop triggers ARP and is dropped;
+     * wait (time-based, not a microsecond-fast count) for the ARP reply so
+     * the datagram actually goes out — a real round-trip takes real ms */
+    uint64_t deadline = mono_ns() + 1000000000ULL;   /* ~1s, IRQ-independent */
+    int rc = -1;
+    do {
+        rc = udp_tx(txdev, dst_ip, s->local_port, dst_port, kbuf, (uint16_t)len);
+        if (rc != -1) break;
+        net_poll();
+    } while (mono_ns() < deadline);
+    r = rc < 0 ? rc : (long)len;
+    return r;
+}
+
+/* Raw or ping-socket ICMP over IPv4: checksum and send, waiting for ARP. */
+static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip)
+{
+    long r = -38;
+    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMP: single skb */
+    netdev_t *txdev = sock_route4(s, dst_ip);
+    if (net_unreachable4(txdev, dst_ip)) return -ENETUNREACH;
+    if (s->type == SOCK_DGRAM) {
+        /* a ping socket sends echo requests only, under its own identifier: its
+         * port, picked now if it has none, as Linux's ping_v4_sendmsg does. The
+         * reply comes back to it by that identifier (sock_icmp_deliver). */
+        if (len < sizeof(icmp_hdr_t) || kbuf[0] != 8 /* ICMP_ECHO */ || kbuf[1] != 0) return -EINVAL;
+        if (!s->local_port && !(s->local_port = free_port(s, AF_INET))) return -EAGAIN;
+        sock_register(s);
+        kbuf[4] = (uint8_t)(s->local_port >> 8);
+        kbuf[5] = (uint8_t)s->local_port;
+    }
+    if (len >= sizeof(icmp_hdr_t)) {
+        icmp_hdr_t *ih = (icmp_hdr_t *)kbuf;
+        ih->checksum = 0;
+        ih->checksum = inet_cksum(kbuf, len);
+        /* time-based ARP resolve (first attempt sends the ARP request; a real
+         * reply takes real ms — a 64-spin count finishes in microseconds and
+         * gives a spurious ENOSYS before the next-hop is ever resolved) */
+        uint64_t deadline = mono_ns() + 1000000000ULL;   /* ~1s, IRQ-independent */
+        r = -113;   /* EHOSTUNREACH if the next hop never resolves */
+        do {
+            skb_t *skb = skb_alloc();
+            if (!skb) { r = -12; break; }
+            memcpy(skb->data, kbuf, len);
+            skb->len = (uint16_t)len;
+            int rc = ip_tx(txdev, skb, dst_ip, 1 /* IPPROTO_ICMP */);
+            if (rc >= 0) { r = (long)len; break; }
+            if (rc != -1) { r = rc; break; }
+            net_poll();  /* drain RX — ARP reply may arrive */
+        } while (mono_ns() < deadline);
+    }
+    return r;
+}
+
+/* IPv4 datagram or raw send (also an IPv6 socket that went v4-mapped).
+ * ka: kernel copy of the destination, addrlen bytes of it, or NULL. */
+static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t addrlen, int kind)
+{
+    uint32_t dst_ip; uint16_t dst_port;
+    uint16_t dfam = 0;
+    if (ka && s->v4mapped) memcpy(&dfam, ka, sizeof(dfam));
+    if (ka && addrlen < (dfam == AF_INET6 ? SIN6_LEN_RFC2133 : sizeof(sockaddr_in_t))) return -EINVAL;
+    if (ka && dfam == AF_INET6) {                       /* ::ffff:a.b.c.d from a mapped socket */
+        sockaddr_in6_t sa6;
+        memcpy(&sa6, ka, sizeof(sa6));
+        if (!in6_v4mapped(&sa6.sin6_addr, &dst_ip)) return -ENETUNREACH;
+        dst_port = ntohs(sa6.sin6_port);
+    } else if (ka) {
+        sockaddr_in_t sa;
+        memcpy(&sa, ka, sizeof(sa));
+        dst_ip   = ntohl(sa.sin_addr);
+        if (!dst_ip) dst_ip = 0x7f000001;   /* the wildcard: this host, as Linux (bind05 got EINVAL) */
+        dst_port = ntohs(sa.sin_port);
+    } else {
+        dst_ip = s->remote_ip; dst_port = s->remote_port;
+    }
+
+    /* UDP datagrams up to the IPv4 max (65507) are fragmented by ip_tx; a larger
+     * one is EMSGSIZE, as Linux (LTP sendto01 got 0). Other paths (raw ICMP)
+     * still copy into one skb and clamp. */
+    if (len > 65507 && s->type == SOCK_DGRAM && s->proto != 1) return -EMSGSIZE;
+    if (len > 65507) len = 65507;
+    uint8_t *kbuf = kmalloc(len);
+    if (!kbuf) return -ENOMEM;
+    if (copy_from_buf(kbuf, buf, len, kind) != 0) { kfree(kbuf); return -EFAULT; }
+
+    long r = -38;
+    if (s->type == SOCK_DGRAM && s->proto != 1 /* not an ICMP ping socket */) {
+        /* a datagram to this host is delivered before the send returns, as
+         * Linux: through the net thread a recvmmsg right after a sendmmsg of
+         * two found only the first (c-dgramgather, now and then) */
+        process_t *self = task_current();
+        self->net_lo_inline = 1;
+        r = sendto_udp4(s, kbuf, len, dst_ip, dst_port);
+        self->net_lo_inline = 0;
+        net_lo_drain();
+    } else if ((s->type == SOCK_RAW || s->type == SOCK_DGRAM) && s->proto == 1 /* IPPROTO_ICMP */) {
+        r = sendto_icmp4(s, kbuf, len, dst_ip);
+    }
+    kfree(kbuf);
+    return r;
+}
+
+static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
+                        const void *uaddr, uint32_t addrlen, int kind)
+{
+    uint8_t ka[SOCK_ADDR_MAX];
+    const uint8_t *kaddr = NULL;
+    if (uaddr) {
+        long e = sock_addr_in(ka, uaddr, addrlen);
+        if (e) return e;
+        kaddr = ka;
+    }
+    if (s->domain == AF_NETLINK) {
+        k_iovec v = { (void *)buf, len };
+        return nl_sendv(s, &v, 1, uaddr, addrlen, kind);
+    }
+    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, kaddr, addrlen, kind);
+    /* AF_UNIX send()/sendto() delivers through the peer's queue, not the IP
+     * stack. Without this an AF_UNIX datagram socket (s->dev is set like any
+     * socket) falls into the udp_tx path below and is shipped as a bogus UDP
+     * frame — exactly what a libc syslog write to /dev/log does. */
+    if (s->domain == AF_UNIX)
+        return kaddr && unix_by_name(s) ? unix_dgram_user(s, buf, len, nonblock, kind, kaddr, addrlen)
+                                        : unix_send_user(s, buf, len, nonblock, kind);
+    /* a datagram with nowhere to go: no address given, none connected */
+    if (s->type == SOCK_DGRAM && !uaddr && !s->remote_port) return -EDESTADDRREQ;
+    if (s->type == SOCK_STREAM)   /* the connected remote; a dst in uaddr means nothing */
+        return tcp_stream_tx(s, buf, len, nonblock, kind);
+    if (!s->dev) return -EBADF;
+
+    if (s->domain == AF_INET6 && kaddr && addrlen < SIN6_LEN_RFC2133) return -EINVAL;
+    if (s->domain == AF_INET6 && s->type == SOCK_DGRAM && s->proto != IPPROTO_ICMPV6 && kaddr) {
+        long e = sendto_v4mapped(s, kaddr);
+        if (e) return e;
+    }
+    if (s->domain == AF_INET6) {
+        return sendto_ipv6(s, buf, len, kaddr, kind);
+    }
+
+    return sendto_ipv4(s, buf, len, kaddr, addrlen, kind);
+}
+
+/* IPv4 multicast membership, kept as Linux keeps it per socket: a group joined
+ * twice is EADDRINUSE, one never joined cannot be left (EADDRNOTAVAIL), at most
+ * 20, only multicast addresses. A socket accept() makes starts with none. The
+ * options were taken and forgotten, so leaving a group the socket never joined
+ * succeeded (LTP accept02). Membership is bookkeeping only: REaOS receives no
+ * multicast traffic yet. opt: IP_ADD_MEMBERSHIP 35, IP_DROP_MEMBERSHIP 36
+ * (ip_mreq: the group first), MCAST_JOIN_GROUP 42, MCAST_LEAVE_GROUP 45
+ * (group_req: an interface, then a sockaddr_storage aligned as long). */
+static long ip_membership(socket_t *s, int opt, const void *val, uint32_t len)
+{
+    if (s->domain != AF_INET) return -ENOPROTOOPT;
+    uint32_t g;
+    if (opt == 35 || opt == 36) {
+        uint8_t m[8];
+        if (len < sizeof(m)) return -EINVAL;
+        if (!val || copy_from_user(m, val, sizeof(m)) != 0) return -EFAULT;
+        g = (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+    } else {
+        size_t off = sizeof(unsigned long);   /* gr_group after gr_interface */
+        uint8_t sa[8];
+        if (len < off + 16) return -EINVAL;
+        if (!val || copy_from_user(sa, (const uint8_t *)val + off, sizeof(sa)) != 0) return -EFAULT;
+        if ((sa[0] | sa[1] << 8) != AF_INET) return -EINVAL;
+        g = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    }
+    if ((g >> 28) != 0xE) return -EINVAL;
+    int at = -1;
+    for (int i = 0; i < s->mc4_n; i++) if (s->mc4[i] == g) at = i;
+    if (opt == 35 || opt == 42) {
+        if (at >= 0) return -EADDRINUSE;
+        if (s->mc4_n >= 20) return -ENOBUFS;
+        s->mc4[s->mc4_n++] = g;
+        return 0;
+    }
+    if (at < 0) return -EADDRNOTAVAIL;
+    s->mc4[at] = s->mc4[--s->mc4_n];
+    return 0;
+}
+
+/* IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP (struct ipv6_mreq: the group, then the
+ * interface, 0 for the route's), as Linux: a group only (EINVAL), an interface
+ * that is (ENODEV), a group joined twice on one interface EADDRINUSE, one not
+ * joined left EADDRNOTAVAIL. The list grows as needed; a multicast sent to a
+ * joined group comes back to this machine's sockets (ipv6.c). */
+static long ipv6_membership(socket_t *s, int opt, const void *val, uint32_t len)
+{
+    struct { in6_addr_t addr; int32_t ifindex; } m;
+    if (s->domain != AF_INET6 || s->type == SOCK_STREAM) return -ENOPROTOOPT;
+    if (len < sizeof(m)) return -EINVAL;
+    if (!val || copy_from_user(&m, val, sizeof(m)) != 0) return -EFAULT;
+    if (!in6_is_mcast(&m.addr)) return -EINVAL;
+    if (m.ifindex && !net_dev_by_index(m.ifindex)) return -ENODEV;
+    struct ip6_group *grown = NULL;
+    for (;;) {
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        int at = -1;
+        for (uint32_t i = 0; i < s->mc6_n; i++)
+            if (in6_eq(&s->mc6[i].addr, &m.addr) && s->mc6[i].ifindex == m.ifindex) at = (int)i;
+        if (opt == 21 /* IPV6_LEAVE_GROUP */) {
+            if (at >= 0) s->mc6[at] = s->mc6[--s->mc6_n];
+            spin_unlock_irq(&gsock_lock, f);
+            kfree(grown);
+            return at >= 0 ? 0 : -EADDRNOTAVAIL;
+        }
+        if (at >= 0) { spin_unlock_irq(&gsock_lock, f); kfree(grown); return -EADDRINUSE; }
+        if (s->mc6_n < s->mc6_cap) {
+            s->mc6[s->mc6_n].addr = m.addr;
+            s->mc6[s->mc6_n++].ifindex = m.ifindex;
+            spin_unlock_irq(&gsock_lock, f);
+            kfree(grown);
+            return 0;
+        }
+        /* full: a list twice the size, made with the lock dropped */
+        uint32_t cap = s->mc6_cap ? s->mc6_cap * 2 : 4;
+        spin_unlock_irq(&gsock_lock, f);
+        kfree(grown);
+        grown = kmalloc(cap * sizeof(*grown));
+        if (!grown) return -ENOMEM;
+        f = spin_lock_irq(&gsock_lock);
+        if (s->mc6_cap < cap) {   /* nobody grew it meanwhile */
+            if (s->mc6_n) memcpy(grown, s->mc6, s->mc6_n * sizeof(*grown));
+            struct ip6_group *old = s->mc6;
+            s->mc6 = grown;
+            s->mc6_cap = cap;
+            grown = old;   /* freed on the way out */
+        }
+        spin_unlock_irq(&gsock_lock, f);
+    }
+}
+
+#define MSG_OOB_      0x1
+#define MSG_NOSIGNAL_ 0x4000
+
+/* A send that met a closed or unconnected stream (EPIPE) also raises SIGPIPE
+ * unless MSG_NOSIGNAL, as Linux; REaOS's sockets never did. */
+static long sock_epipe(long r, int flags)
+{
+    if (r == -EPIPE && !(flags & MSG_NOSIGNAL_)) task_signal(task_current(), SIGPIPE);
+    return r;
+}
+
+/* UDP has no out-of-band data: MSG_OOB is EOPNOTSUPP, as Linux udp_sendmsg
+ * (LTP sendto01 "invalid flags set" was sent) */
+static int sock_oob_refused(const socket_t *s, int flags)
+{
+    return (flags & MSG_OOB_) && s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6);
+}
+
+#define MSG_MORE_     0x8000
+
+/* UDP MSG_MORE, as Linux (corking): a send with it adds to a datagram that is
+ * not sent yet, and the next send without it sends the whole as one, to the
+ * address that send gives (or the connected peer). REaOS sent each piece at
+ * once (LTP send02: 16 bytes read where 16+1 were one datagram). Returns 1
+ * with *r set when it took the send; buf is the caller's memory. */
+static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len, int flags,
+                         const void *uaddr, uint32_t addrlen, long *r)
+{
+    int udp = s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6) && s->proto != 1;
+    if (!udp || (!(flags & MSG_MORE_) && !s->udp_cork_len)) return 0;
+    size_t total = s->udp_cork_len + len;
+    if (total > 65507) {   /* the corked datagram would be too big: dropped, as Linux */
+        kfree(s->udp_cork); s->udp_cork = NULL; s->udp_cork_len = 0;
+        *r = -EMSGSIZE;
+        return 1;
+    }
+    uint8_t *nb = kmalloc(total ? total : 1);
+    if (!nb) { *r = -ENOMEM; return 1; }
+    if (s->udp_cork_len) memcpy(nb, s->udp_cork, s->udp_cork_len);
+    if (len && copy_from_user(nb + s->udp_cork_len, buf, len) != 0) { kfree(nb); *r = -EFAULT; return 1; }
+    kfree(s->udp_cork);
+    s->udp_cork = nb;
+    s->udp_cork_len = (uint32_t)total;
+    if (flags & MSG_MORE_) { *r = (long)len; return 1; }
+    long sr = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, BUF_KERNEL);
+    s->udp_cork = NULL; s->udp_cork_len = 0;
+    kfree(nb);
+    *r = sr < 0 ? sr : (long)len;
+    return 1;
+}
+
+static long sys_sendto(int fd, const void *buf, size_t len, int flags,
+                       const void *uaddr, uint32_t addrlen)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
+    if (!access_ok(buf, len)) return -EFAULT;
+    long cr;
+    if (udp_cork_send(s, sock_nonblocking(fd, flags), buf, len, flags, uaddr, addrlen, &cr)) return cr;
+    if (tcp_more_hold(s, buf, len, flags, BUF_USER, &cr)) return cr;
+    return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, BUF_USER), flags);
+}
+
+/* klen: kernel copy of the caller's name length, NULL when no name is wanted */
+/* the sender's address as recvfrom/recvmsg report it: its port, and the
+ * group as a mask (Linux's netlink_group_mask) */
+static sockaddr_nl_t nl_from_name(const nl_from_t *from)
+{
+    sockaddr_nl_t a = { .nl_family = AF_NETLINK, .nl_pid = from->portid,
+                        .nl_groups = from->group ? 1u << (from->group - 1) : 0 };
+    return a;
+}
+
+/* recv on a netlink socket */
+static long recvfrom_netlink(socket_t *s, void *buf, size_t len, int flags, int nonblock,
+                             void *uaddr, uint32_t *klen)
+{
+    k_iovec v = { buf, len };
+    int mflags;
+    nl_from_t from = { 0 };
+    long r = netlink_recv(s, &v, 1, flags, nonblock, &mflags, &from, BUF_USER);
+    if (r >= 0 && uaddr && klen) {
+        sockaddr_nl_t a = nl_from_name(&from);
+        if (sock_name_put(uaddr, &a, sizeof(a), klen) != 0) return -EFAULT;
+    }
+    return r;
+}
+
+/* Stream recv: the sender's address, written once per call. */
+static void recv_stream_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen)
+{
+    if (s->v4mapped) {
+        sockaddr_in6_t sa6; memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6; in6_set_v4mapped(&sa6.sin6_addr, skb->src_ip);
+        sa6.sin6_port = htons(skb->src_port);
+        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
+    } else if (s->domain == AF_INET6) {
+        sockaddr_in6_t sa6; memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6; sa6.sin6_addr = skb->src_ip6;
+        sa6.sin6_port = htons(s->remote_port);
+        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
+    } else {
+        sockaddr_in_t sa; memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET; sa.sin_addr = htonl(skb->src_ip);
+        sa.sin_port = htons(skb->src_port);
+        sock_name_put(uaddr, &sa, sizeof(sa), klen);
+    }
+}
+
+/* when a received skb was made (CLOCK_REALTIME), for SO_TIMESTAMP, and for
+ * IPv6 what it came with (ip6 set): IPV6_PKTINFO's address and interface,
+ * IPV6_HOPLIMIT's hop limit */
+typedef struct {
+    int64_t sec; int32_t nsec; int set;
+    uint8_t ip6, hops; int32_t ifindex; in6_addr_t dst;
+} skb_tstamp_t;
+
+static void ts_take(skb_tstamp_t *ts, const skb_t *skb)
+{
+    ts->sec = skb->tstamp_sec;
+    ts->nsec = skb->tstamp_nsec;
+    ts->set = 1;
+    ts->ip6 = skb->ip6_info;
+    if (!skb->ip6_info) return;
+    ts->hops = skb->hop_limit;
+    ts->ifindex = skb->ll_ifindex;
+    ts->dst = skb->dst_ip6;
+}
+
+/* The bytes the caller's iovecs hold together. */
+static size_t iov_total(const k_iovec *iov, uint64_t niov)
+{
+    size_t t = 0;
+    for (uint64_t i = 0; i < niov; i++) t += (size_t)iov[i].len;
+    return t;
+}
+
+/* Copy n bytes into the caller's iovecs, starting off bytes into them as if
+ * they were one buffer: recvmsg fills every iovec in order, not just the first. */
+static int iov_put(const k_iovec *iov, uint64_t niov, size_t off, const void *src, size_t n)
+{
+    const uint8_t *p = src;
+    for (uint64_t i = 0; i < niov && n; i++) {
+        if (off >= iov[i].len) { off -= (size_t)iov[i].len; continue; }
+        size_t c = (size_t)iov[i].len - off;
+        if (c > n) c = n;
+        if (copy_to_user((char *)iov[i].base + off, p, c) != 0) return -EFAULT;
+        p += c; n -= c; off = 0;
+    }
+    return 0;
+}
+
+/* SOCK_STREAM has no message boundaries: one recv drains as many queued
+ * bytes as fit in the iovecs, coalescing across writes. Applies
+ * to TCP and unix stream alike. DGRAM/RAW preserve per-datagram boundaries
+ * (handled below). */
+/* ts (may be NULL): set to the arrival time of the last skb taken, as Linux
+ * reports for TCP (SO_TIMESTAMP) */
+/* MSG_PEEK: what a receive would take, copied while it stays queued: a
+ * stream's bytes across its queued pieces, or the first datagram (*full: its
+ * whole length). Copied under the queue's lock into kb (cap bytes), so a
+ * sibling's receive cannot free a piece midway; *hdr gets the first piece's
+ * header for its sender's name and time. 0: the queue is empty. Linux's
+ * receives all peek this way; REaOS consumed the data instead, and systemd
+ * 262's PID 1, which peeks each varlink request first, lost every one. */
+#define PEEK_MAX 65536
+static long sock_peek_copy(socket_t *s, uint8_t *kb, size_t cap, int stream, size_t *full, skb_t *hdr)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    skb_t *skb = s->recv_head;
+    if (!skb) { spin_unlock_irq(&s->recv_lock, f); return 0; }
+    *hdr = *skb;
+    *full = skb->len;
+    size_t n = 0;
+    for (; skb && n < cap; skb = stream ? skb->next : NULL) {
+        size_t c = skb->len < cap - n ? skb->len : cap - n;
+        memcpy(kb + n, skb->data, c);
+        n += c;
+        if (stream && skb->scm_nfiles && skb != s->recv_head) break;   /* a read stops at passed files */
+    }
+    spin_unlock_irq(&s->recv_lock, f);
+    return (long)n ? (long)n : (stream ? 0 : -1);   /* -1: an empty datagram */
+}
+
+static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int nonblock,
+                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts,
+                            int peek)
+{
+    size_t len = iov_total(iov, niov);
+    /* nothing asked for: 0 at once, the data left queued (Linux). The copy
+     * loop below takes nothing for 0, and the "data came in" check after it
+     * would send it round again for good. */
+    if (len == 0) return 0;
+    uint8_t *pk __attribute__((cleanup(kptr_put))) = NULL;
+    skb_t *hdr __attribute__((cleanup(kptr_put))) = NULL;   /* skb_t is too big for the stack */
+    size_t pcap = len < PEEK_MAX ? len : PEEK_MAX;
+    if (peek && (!(pk = kmalloc(pcap)) || !(hdr = kmalloc(sizeof *hdr)))) return -ENOMEM;
+    while (1) {
+        size_t total = 0;
+        int got_addr = 0;
+        if (peek) {
+            size_t full;
+            long n = sock_peek_copy(s, pk, pcap, 1, &full, hdr);
+            if (n > 0) {
+                if (iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -14;
+                if (uaddr && klen) recv_stream_name(s, hdr, uaddr, klen);
+                if (ts) ts_take(ts, hdr);
+                return n;
+            }
+        }
+        while (!peek && total < len) {
+            uint64_t f = spin_lock_irq(&s->recv_lock);
+            skb_t *skb = s->recv_head;
+            if (!skb) { spin_unlock_irq(&s->recv_lock, f); break; }
+            s->recv_head = skb->next;
+            if (!s->recv_head) s->recv_tail = NULL;
+            spin_unlock_irq(&s->recv_lock, f);
+            unix_dequeued(s);
+
+            size_t n = skb->len < (len - total) ? skb->len : (len - total);
+            if (n && iov_put(iov, niov, total, skb->data, n) != 0) {
+                skb_free(skb);
+                return total ? (long)total : -14;
+            }
+            if (uaddr && klen && !got_addr) {
+                recv_stream_name(s, skb, uaddr, klen);
+                got_addr = 1;
+            }
+            if (ts) ts_take(ts, skb);
+            total += n;
+            if (n < skb->len) {                     /* buf full: requeue remainder */
+                skb->data += n; skb->len -= (uint16_t)n;
+                uint64_t f2 = spin_lock_irq(&s->recv_lock);
+                skb->next = s->recv_head; s->recv_head = skb;
+                if (!s->recv_tail) s->recv_tail = skb;
+                spin_unlock_irq(&s->recv_lock, f2);
+                break;
+            }
+            skb_free(skb);
+        }
+        if (total > 0) {
+            tcp_rx_consumed(s, (uint32_t)total);
+            return (long)total;
+        }
+        uint64_t f = spin_lock_irq(&s->recv_lock);
+        if (s->recv_head) { spin_unlock_irq(&s->recv_lock, f); continue; }
+        if (sock_at_eof(s)) { spin_unlock_irq(&s->recv_lock, f); return sock_eof_rc(s); }
+        if (nonblock) { spin_unlock_irq(&s->recv_lock, f); return -EAGAIN; }
+        if (rcv_deadline && kernel_ticks >= rcv_deadline) {
+            spin_unlock_irq(&s->recv_lock, f); return -EAGAIN;   /* SO_RCVTIMEO */
+        }
+        s->recv_waiter = task_current();
+        if (rcv_deadline) { task_current()->wake_deadline = rcv_deadline; sched_note_wake_deadline(rcv_deadline); }
+        task_sleep_unlock(&s->recv_lock, f);
+        task_current()->wake_deadline = 0;
+        if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
+    }
+}
+
+/* Datagram recv: the sender's address, from the packet itself. */
+static void recv_dgram_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen)
+{
+    if (!klen) {
+        /* no name wanted */
+    } else if (uaddr && s->domain == AF_UNIX) {
+        /* the sender's bound name, as Linux: a server answers by sendto() to it
+         * (LTP bind05); an unbound sender gives no name, length 0 */
+        if (!skb->unix_src_len) { *klen = 0; return; }
+        sockaddr_un_t su;
+        memset(&su, 0, sizeof(su));
+        su.sun_family = AF_UNIX;
+        memcpy(su.sun_path, skb->unix_src, skb->unix_src_len);
+        sock_name_put(uaddr, &su, (uint32_t)(sizeof(su.sun_family) + skb->unix_src_len), klen);
+    } else if (uaddr && s->domain == AF_PACKET) {
+        sockaddr_ll_t a;
+        memset(&a, 0, sizeof(a));
+        a.sll_family   = AF_PACKET;
+        a.sll_protocol = skb->ll_proto;
+        a.sll_ifindex  = skb->ll_ifindex;
+        a.sll_hatype   = skb->ll_loop ? 772 /* ARPHRD_LOOPBACK */ : 1 /* ARPHRD_ETHER */;
+        a.sll_pkttype  = skb->ll_pkttype;
+        a.sll_halen    = 6;
+        memcpy(a.sll_addr, skb->ll_src, 6);
+        sock_name_put(uaddr, &a, sizeof(a), klen);
+    } else if (uaddr && s->v4mapped) {
+        sockaddr_in6_t sa6;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        in6_set_v4mapped(&sa6.sin6_addr, skb->src_ip);
+        sa6.sin6_port   = htons(skb->src_port);
+        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
+    } else if (uaddr && s->domain == AF_INET6) {
+        sockaddr_in6_t sa6;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        sa6.sin6_addr   = skb->src_ip6;
+        /* the datagram's own source port: the socket's peer port is 0 when it
+         * is not connected, and a reply to port 0 reached nobody (asyncio's
+         * test_create_datagram_endpoint_ipv6) */
+        sa6.sin6_port   = htons(skb->src_port ? skb->src_port : s->remote_port);
+        /* a link-local source names its link (Linux's ipv6_iface_scope_id) */
+        if (skb->ip6_info && in6_is_ll(&skb->src_ip6))
+            sa6.sin6_scope_id = (uint32_t)skb->ll_ifindex;
+        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
+    } else if (uaddr) {
+        sockaddr_in_t sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        if (s->type == SOCK_RAW && skb->len >= 20) {
+            /* extract src IP from the prepended IP header (network byte order) */
+            uint32_t src_net;
+            memcpy(&src_net, skb->data + 12, 4);
+            sa.sin_addr = src_net;
+            sa.sin_port = htons(s->remote_port);
+        } else {
+            /* the datagram's real origin, not the socket's remote — an
+             * unconnected socket has none, and senders verify the source */
+            sa.sin_addr = htonl(skb->src_ip);
+            sa.sin_port = htons(skb->src_port);
+        }
+        sock_name_put(uaddr, &sa, sizeof(sa), klen);
+    }
+}
+
+/* Datagram and raw recv: one queued packet per call, its boundary kept.
+ * Never a SOCK_STREAM socket: do_recvfrom sends those to recvfrom_stream.
+ * A packet longer than the iovecs is cut: *mflags gets MSG_TRUNC, and with
+ * MSG_TRUNC in flags the call returns the packet's real length (Linux). */
+static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int nonblock,
+                           int flags, int *mflags,
+                           void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts)
+{
+    size_t len = iov_total(iov, niov);
+    uint8_t *pk __attribute__((cleanup(kptr_put))) = NULL;
+    skb_t *hdr __attribute__((cleanup(kptr_put))) = NULL;   /* skb_t is too big for the stack */
+    size_t pcap = len < PEEK_MAX ? len : PEEK_MAX;
+    if ((flags & MSG_PEEK_) && (!(pk = kmalloc(pcap ? pcap : 1)) || !(hdr = kmalloc(sizeof *hdr)))) return -ENOMEM;
+    while (1) {
+        if (flags & MSG_PEEK_) {   /* the first datagram, left queued */
+            size_t full = 0;
+            long n = sock_peek_copy(s, pk, pcap, 0, &full, hdr);
+            if (n != 0) {
+                if (n < 0) n = 0;   /* an empty datagram */
+                if (n && iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -EFAULT;
+                recv_dgram_name(s, hdr, uaddr, klen);
+                if (ts) ts_take(ts, hdr);
+                if (full > (size_t)n && mflags) *mflags |= MSG_TRUNC_;
+                return (long)((flags & MSG_TRUNC_) ? full : (size_t)n);
+            }
+        }
+        uint64_t f = spin_lock_irq(&s->recv_lock);
+        skb_t *skb = s->recv_head;
+        if (skb && (flags & MSG_PEEK_)) { spin_unlock_irq(&s->recv_lock, f); continue; }   /* arrived meanwhile: peek again */
+        if (skb) {
+            s->recv_head = skb->next;
+            if (!s->recv_head) s->recv_tail = NULL;
+            spin_unlock_irq(&s->recv_lock, f);
+            unix_dequeued(s);
+            size_t n = skb->len < len ? skb->len : len;
+            if (n && iov_put(iov, niov, 0, skb->data, n) != 0) {
+                skb_free(skb);
+                return -EFAULT;
+            }
+            recv_dgram_name(s, skb, uaddr, klen);
+            if (ts) ts_take(ts, skb);
+            size_t full = skb->len;
+            skb_free(skb);   /* a datagram: what did not fit is dropped */
+            if (full > n && mflags) *mflags |= MSG_TRUNC_;
+            return (long)((flags & MSG_TRUNC_) ? full : n);
+        }
+        /* a seqpacket pair whose peer is gone reads end of file, as on Linux.
+         * Rust's Command::spawn waits on such a pair for exec to close it; without
+         * this VS Code's proxy resolver (gsettings monitor) hung the main process. */
+        if (s->domain == AF_UNIX && s->unix_seqpacket && sock_at_eof(s)) {
+            spin_unlock_irq(&s->recv_lock, f); return 0;
+        }
+        if (nonblock) { spin_unlock_irq(&s->recv_lock, f); return -EAGAIN; }
+        if (rcv_deadline && kernel_ticks >= rcv_deadline) {
+            spin_unlock_irq(&s->recv_lock, f); return -EAGAIN;   /* SO_RCVTIMEO */
+        }
+        s->recv_waiter = task_current();
+        if (rcv_deadline) { task_current()->wake_deadline = rcv_deadline; sched_note_wake_deadline(rcv_deadline); }
+        task_sleep_unlock(&s->recv_lock, f);
+        task_current()->wake_deadline = 0;
+        if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
+    }
+}
+
+/* recv into iovecs the caller checked with access_ok; never netlink.
+ * *mflags (may be NULL) collects the msg_flags recvmsg reports. */
+#define MSG_ERRQUEUE_ 0x2000
+
+/* Receive flags with nothing to give, as Linux: MSG_ERRQUEUE on an INET socket
+ * reads the error queue, empty here: EAGAIN; MSG_OOB on a stream asks for
+ * urgent data, which REaOS never holds: EINVAL. Both read data instead (LTP
+ * recv01, recvmsg01). */
+static long recv_flags_refused(const socket_t *s, int flags)
+{
+    if ((flags & MSG_ERRQUEUE_) && (s->domain == AF_INET || s->domain == AF_INET6)) return -EAGAIN;
+    if ((flags & MSG_OOB_) && s->type == SOCK_STREAM) return -EINVAL;
+    return 0;
+}
+
+static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int *mflags,
+                       void *uaddr, uint32_t *klen, skb_tstamp_t *ts)
+{
+    int nonblock = sock_nonblocking(fd, flags);
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    long rf = recv_flags_refused(s, flags);
+    if (rf) return rf;
+    uint64_t rcv_deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
+
+    if (s->type == SOCK_STREAM) {
+        return recvfrom_stream(s, iov, niov, nonblock, uaddr, klen, rcv_deadline, ts, flags & MSG_PEEK_);
+    }
+
+    return recvfrom_dgram(s, iov, niov, nonblock, flags, mflags, uaddr, klen, rcv_deadline, ts);
+}
+
+static long do_recvfrom(int fd, void *buf, size_t len, int flags, void *uaddr, uint32_t *klen)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (!access_ok(buf, len)) return -EFAULT;
+
+    if (s->domain == AF_NETLINK) {
+        return recvfrom_netlink(s, buf, len, flags, sock_nonblocking(fd, flags), uaddr, klen);
+    }
+    k_iovec v = { buf, len };
+    return do_recviov(fd, &v, 1, flags, NULL, uaddr, klen, NULL);
+}
+
+static long sys_recvfrom(int fd, void *buf, size_t len, int flags,
+                         void *uaddr, uint32_t *addrlen)
+{
+    if (!uaddr || !addrlen) return do_recvfrom(fd, buf, len, flags, NULL, NULL);
+    uint32_t l;
+    if (copy_from_user(&l, addrlen, sizeof(l)) != 0) return -EFAULT;
+    if ((int)l < 0) return -EINVAL;
+    long r = do_recvfrom(fd, buf, len, flags, uaddr, &l);
+    if (r >= 0 && copy_to_user(addrlen, &l, sizeof(l)) != 0) return -EFAULT;
+    return r;
+}
+
+/* sendmsg/recvmsg — vectored send/receive + SCM_RIGHTS fd-passing over AF_UNIX.
+ * Plain data delegates to the tested sendto/recvfrom/read/write paths. */
+/* The user's struct msghdr: pointers and size_t lengths are the user's
+ * word size (56 bytes on a 64-bit machine, 28 on o32), as in Linux. */
+typedef struct {
+    void     *msg_name;
+    uint32_t  msg_namelen;
+    k_iovec  *msg_iov;
+    size_t    msg_iovlen;
+    void     *msg_control;
+    size_t    msg_controllen;
+    int       msg_flags;
+} k_msghdr;
+#define MSG_NAMELEN_OFF    __builtin_offsetof(k_msghdr, msg_namelen)
+#define MSG_CONTROLLEN_OFF __builtin_offsetof(k_msghdr, msg_controllen)
+#define MSG_FLAGS_OFF      __builtin_offsetof(k_msghdr, msg_flags)
+
+typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } k_cmsghdr;
+#define CMSG_ALIGN_(n) (((n) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define SOL_SOCKET_  ARCH_SOL_SOCKET   /* control messages carry the user's number */
+#define SCM_RIGHTS_  1
+#define MSG_CTRUNC_  8
+
+/* A datagram or seqpacket message sent in pieces is one message however many
+ * pieces it comes in, as Linux: gathered here. Sent piece by piece, "one"+"two"
+ * on UDP arrived as two datagrams (LTP sendmmsg01). AF_UNIX without a name goes
+ * through its peer's queue and may wait; the rest (UDP, raw, packet, a named
+ * AF_UNIX send) through sock_sendto with kernel data. */
+static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, const k_iovec *iov)
+{
+    int unix_peer = ns->domain == AF_UNIX && !m->msg_name;
+    size_t want = 0;
+    for (uint64_t i = 0; i < m->msg_iovlen; i++) want += (size_t)iov[i].len;
+    if (want > (unix_peer ? UNIX_DGRAM_MAX : 65535)) return -EMSGSIZE;
+    uint8_t *kb = kmalloc(want ? want : 1);
+    if (!kb) return -ENOMEM;
+    size_t dl = 0;
+    for (uint64_t i = 0; i < m->msg_iovlen; i++) {
+        if (iov[i].len && copy_from_user(kb + dl, iov[i].base, (size_t)iov[i].len) != 0) { kfree(kb); return -EFAULT; }
+        dl += (size_t)iov[i].len;
+    }
+    long r;
+    if (unix_peer) {
+        vfs_file_t *sf = fd_get(task_current()->fds, fd);
+        int nb = sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK));
+        /* A datagram socket connect()ed to a name has no peer object: glibc's
+         * syslog and logger send header and text as two pieces to /dev/log,
+         * and took ENOTCONN, so every syslog line was lost or (LOG_CONS) went
+         * to the console. The gathered message goes by the name, as send() does. */
+        r = unix_by_name(ns) ? unix_dgram_user(ns, kb, dl, nb, BUF_KERNEL, NULL, 0)
+                             : unix_send_wait(ns, kb, dl, nb);
+    } else if (!tcp_more_hold(ns, kb, dl, flags, BUF_KERNEL, &r)) {
+        r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, BUF_KERNEL);
+    }
+    kfree(kb);
+    return r;
+}
+
+static long sendmsg_impl(int fd, const void *umsg, int flags);
+
+static long sys_sendmsg(int fd, const void *umsg, int flags)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (s && sock_oob_refused(s, flags)) return -EOPNOTSUPP;
+    return sock_epipe(sendmsg_impl(fd, umsg, flags), flags);
+}
+
+static long sendmsg_kmsg(int fd, k_msghdr m, int flags);
+
+static long sendmsg_impl(int fd, const void *umsg, int flags)
+{
+    k_msghdr m;
+    if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
+    return sendmsg_kmsg(fd, m, flags);
+}
+
+/* writev on a socket: one message of all the pieces, as Linux's
+ * sock_write_iter does through sendmsg. Written piece by piece, a datagram
+ * socket sent one datagram per piece: systemd's executor reports a resolved
+ * user as writev(uid, gid, unit) and PID 1 took the 4-byte first datagram for
+ * a short message, so every User= service failed with 217/USER. */
+long sock_writev(int fd, const void *uiov, int cnt)
+{
+    k_msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = (void *)uiov;
+    m.msg_iovlen = (uint64_t)cnt;
+    return sock_epipe(sendmsg_kmsg(fd, m, 0), 0);
+}
+
+static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
+{
+    /* the fd first: an empty message to a bad fd is EBADF, not a send of
+     * nothing (LTP sendmmsg02 got 1 for fd -1) */
+    socket_t *s0 = fd_to_sock(fd);
+    if (!s0) return sock_fd_err(fd);
+    /* no data: nothing to send on a stream; a unix datagram is still one
+     * message, empty, and may carry descriptors (systemd's send_one_fd) */
+    if (m.msg_iovlen == 0 && !(s0->domain == AF_UNIX && s0->type != SOCK_STREAM)) return 0;
+    /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
+    if (m.msg_namelen == 0) m.msg_name = NULL;
+    if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
+    if (m.msg_namelen > SOCK_ADDR_MAX) m.msg_namelen = SOCK_ADDR_MAX;
+    if (m.msg_iovlen > 64) {
+        /* A stream may take part of it: the caller sends the rest. Firefox's IPC
+         * gathers long messages from hundreds of pieces. */
+        socket_t *t = fd_to_sock(fd);
+        if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;
+        m.msg_iovlen = 64;
+    }
+    k_iovec iov[64];
+    if (copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
+    { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
+    /* the whole message before any of it moves, as Linux's import_iovec */
+    for (uint64_t i = 0; i < m.msg_iovlen; i++)
+        if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
+
+    socket_t *ns = fd_to_sock(fd);
+    if (ns && ns->domain == AF_NETLINK)
+        return nl_sendv(ns, iov, m.msg_iovlen, m.msg_name, m.msg_namelen, BUF_USER);
+
+    /* SCM_RIGHTS fd-passing — AF_UNIX only: collect the sender's files, hold an
+     * in-flight reference on each, and deliver them with the data in one skb. */
+    if (m.msg_control && m.msg_controllen >= sizeof(k_cmsghdr)) {
+        socket_t *s = fd_to_sock(fd);
+        if (s && s->domain == AF_UNIX) {
+            uint8_t cb[sizeof(k_cmsghdr) + SKB_SCM_MAX * sizeof(int)];
+            size_t clen = m.msg_controllen < sizeof(cb) ? m.msg_controllen : sizeof(cb);
+            if (copy_from_user(cb, m.msg_control, clen) != 0) return -EFAULT;
+            k_cmsghdr *ch = (k_cmsghdr *)cb;
+            if (m.msg_controllen > sizeof(cb)) {
+                kprintf(KERN_WARN "sendmsg: control %lu bytes too long\n", (unsigned long)m.msg_controllen);
+                return -EINVAL;
+            }
+            /* the rights may follow other messages (SCM_CREDENTIALS): find them */
+            for (size_t co = 0; co + sizeof(k_cmsghdr) <= clen; ) {
+                k_cmsghdr *c = (k_cmsghdr *)(cb + co);
+                if (c->cmsg_len < sizeof(k_cmsghdr) || c->cmsg_len > clen - co) break;
+                if (c->cmsg_level == SOL_SOCKET_ && c->cmsg_type == SCM_RIGHTS_) { ch = c; break; }
+                co += CMSG_ALIGN_(c->cmsg_len);
+            }
+            if (ch->cmsg_level == SOL_SOCKET_ && ch->cmsg_type == SCM_RIGHTS_ &&
+                ch->cmsg_len >= sizeof(k_cmsghdr) && (uint8_t *)ch + ch->cmsg_len <= cb + clen) {
+                int nfd = (int)((ch->cmsg_len - sizeof(k_cmsghdr)) / sizeof(int));
+                if (nfd > SKB_SCM_MAX) {                 /* never lose them quietly */
+                    kprintf(KERN_WARN "sendmsg: %d descriptors, limit %d\n", nfd, SKB_SCM_MAX);
+                    return -EINVAL;
+                }
+                int *cfds = (int *)((uint8_t *)ch + sizeof(k_cmsghdr));
+                process_t *p = task_current();
+                KARRAY(void *, files, nfd); int nf = 0;   /* 1 KB on the stack before */
+                if (!files && nfd) return -ENOMEM;
+                for (int i = 0; i < nfd; i++) {
+                    vfs_file_t *vf = fget_raw(p->fds, cfds[i]);   /* atomic in-flight ref; O_PATH passes too */
+                    if (!vf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EBADF; }
+                    files[nf++] = vf;
+                }
+                /* a stream takes the first skb's worth now, the caller sends the
+                 * rest; a datagram goes whole, with its files */
+                size_t want = 0;
+                for (uint64_t i = 0; i < m.msg_iovlen; i++) want += (size_t)iov[i].len;
+                size_t dcap = s->type == SOCK_STREAM ? SKB_DATA_MAX : UNIX_DGRAM_MAX;
+                if (s->type != SOCK_STREAM && want > dcap) {
+                    for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EMSGSIZE;
+                }
+                if (want > dcap) want = dcap;
+                uint8_t *dbuf = kmalloc(want ? want : 1); size_t dl = 0;
+                if (!dbuf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -ENOMEM; }
+                for (uint64_t i = 0; i < m.msg_iovlen && dl < want; i++) {
+                    size_t c = iov[i].len; if (c > want - dl) c = want - dl;
+                    if (c && copy_from_user(dbuf + dl, iov[i].base, c) != 0) {
+                        kfree(dbuf);
+                        for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EFAULT;
+                    }
+                    dl += c;
+                }
+                int r = unix_by_name(s) ? unix_scm_by_name(s, m.msg_name, m.msg_namelen, dbuf, dl, files, nf)
+                                        : unix_send_scm(s, dbuf, (uint16_t)dl, files, nf);
+                kfree(dbuf);
+                if (r < 0) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return r; }
+                return r;
+            }
+        }
+    }
+
+    /* a message socket's pieces are one message (sendmsg_gather) */
+    if (ns && ns->type != SOCK_STREAM && m.msg_iovlen > 1) return sendmsg_gather(ns, fd, flags, &m, iov);
+
+    long total = 0;
+    for (uint64_t i = 0; i < m.msg_iovlen; i++) {
+        if (iov[i].len == 0) continue;
+        long r = ns
+               ? sys_sendto(fd, iov[i].base, (size_t)iov[i].len, flags, m.msg_name, m.msg_namelen)
+               : vfs_write(fd, iov[i].base, (size_t)iov[i].len);
+        if (r < 0) return total ? total : r;
+        total += r;
+        if ((uint64_t)r < iov[i].len) break;   /* short write: stop */
+    }
+    return total;
+}
+
+/* an empty iovec is how MSG_PEEK|MSG_TRUNC callers size the next datagram */
+static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
+{
+    int mflags = 0;
+    nl_from_t from = { 0 };
+    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from, BUF_USER);
+    if (r < 0) return r;
+    if (m.msg_name) {
+        sockaddr_nl_t a = nl_from_name(&from);
+        uint32_t have = m.msg_namelen < sizeof(a) ? m.msg_namelen : sizeof(a);
+        uint32_t full = sizeof(a);
+        copy_to_user(m.msg_name, &a, have);
+        copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
+    }
+    /* SCM_CREDENTIALS with SO_PASSCRED, as Linux's netlink always gives them:
+     * the kernel's are all 0; udev drops a datagram that comes without them.
+     * The ids as the receiver's user namespace numbers them, as Linux's
+     * scm_recv: root outside reads as the overflow id in a namespace that
+     * does not map it. */
+    size_t cused = 0;
+    if (s->so_passcred && m.msg_control) {
+        uint8_t cc[CMSG_ALIGN_(sizeof(k_cmsghdr) + 12)];
+        k_cmsghdr h = { sizeof(k_cmsghdr) + 12, SOL_SOCKET_, 2 /* SCM_CREDENTIALS */ };
+        user_namespace_t *uns = current_user_ns();
+        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0,
+                             from_kuid(uns, from.uid), from_kgid(uns, from.gid) };
+        memset(cc, 0, sizeof(cc));
+        memcpy(cc, &h, sizeof(h));
+        memcpy(cc + sizeof(h), cred, sizeof(cred));
+        if (m.msg_controllen >= sizeof(cc)) {
+            if (copy_to_user(m.msg_control, cc, sizeof(cc)) == 0) cused = sizeof(cc);
+        } else {
+            mflags |= 0x08;   /* MSG_CTRUNC */
+        }
+    }
+    copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cused, sizeof(cused));
+    copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
+    return r;
+}
+
+/* recvmsg's control buffer, filled as Linux's put_cmsg fills it: a message
+ * that does not fit is cut to the room left (its cmsg_len says so) and sets
+ * MSG_CTRUNC; with no buffer, or less room than a header, nothing is written
+ * and MSG_CTRUNC is set. */
+typedef struct { char *ctl; size_t room, used; int trunc; } cmsg_out_t;
+
+static void cmsg_out_init(cmsg_out_t *o, const k_msghdr *m)
+{
+    o->ctl = m->msg_control;
+    o->room = m->msg_control ? (size_t)m->msg_controllen : 0;
+    o->used = 0;
+    o->trunc = 0;
+}
+
+static void cmsg_put_lv(cmsg_out_t *o, int level, int type, const void *data, size_t dlen)
+{
+    if (!o->ctl || o->room < sizeof(k_cmsghdr)) { o->trunc = 1; return; }
+    size_t full = sizeof(k_cmsghdr) + dlen, cl = full;
+    if (cl > o->room) { o->trunc = 1; cl = o->room; }
+    k_cmsghdr h = { cl, level, type };
+    char *dst = o->ctl + o->used;
+    if (copy_to_user(dst, &h, sizeof(h)) != 0 ||
+        (cl > sizeof(h) && copy_to_user(dst + sizeof(h), data, cl - sizeof(h)) != 0)) {
+        o->room = 0;                                     /* unwritable: no more */
+        return;
+    }
+    size_t space = CMSG_ALIGN_(full);
+    if (space > o->room) space = o->room;
+    o->used += space; o->room -= space;
+}
+
+static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
+{
+    cmsg_put_lv(o, SOL_SOCKET_, type, data, dlen);
+}
+
+/* IPV6_PKTINFO (50: the destination address and the interface it came in
+ * on) and IPV6_HOPLIMIT (52: the hop limit it came with), at level
+ * IPPROTO_IPV6, for the socket that asked (RFC 3542 6) */
+static void cmsg_put_ip6(cmsg_out_t *o, const socket_t *s, const skb_tstamp_t *ts)
+{
+    if (!ts->ip6) return;
+    if (s->ip6_recvpktinfo) {
+        struct { in6_addr_t addr; int32_t ifindex; } pi = { ts->dst, ts->ifindex };
+        cmsg_put_lv(o, 41, 50, &pi, sizeof(pi));
+    }
+    if (s->ip6_recvhoplimit) {
+        int h = ts->hops;
+        cmsg_put_lv(o, 41, 52, &h, sizeof(h));
+    }
+}
+
+/* SO_TIMESTAMP's control message for a skb made at sec.nsec: SCM_TIMESTAMP
+ * (29) with the arch's struct timeval, SCM_TIMESTAMPNS (35) with its struct
+ * timespec, or with SO_TS_NEW SCM_TIMESTAMP_NEW (63) / SCM_TIMESTAMPNS_NEW
+ * (64) with two 64-bit fields, which a 32-bit libc with a 64-bit time_t asks for. */
+static void cmsg_put_tstamp(cmsg_out_t *o, const socket_t *s, int64_t sec, int32_t nsec)
+{
+    if (!(s->so_tstamp & SO_TS_ON)) return;
+    int ns = (s->so_tstamp & SO_TS_NS) != 0;
+    int64_t frac = ns ? nsec : nsec / 1000;
+    if (s->so_tstamp & SO_TS_NEW) {
+        int64_t v[2] = { sec, frac };
+        cmsg_put(o, ns ? 64 : 63, v, sizeof(v));
+    } else {
+        long v[2] = { (long)sec, (long)frac };
+        cmsg_put(o, ns ? 35 : 29, v, sizeof(v));
+    }
+}
+
+/* Writes back msg_controllen and msg_flags (MSG_CTRUNC, MSG_TRUNC). */
+static void cmsg_out_done(const cmsg_out_t *o, void *umsg, int mflags)
+{
+    if (o->used) { size_t cl = o->used; copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cl, sizeof(cl)); }
+    if (o->trunc) mflags |= MSG_CTRUNC_;
+    if (mflags) copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
+}
+
+/* Unix recvmsg control data in Linux's order: the timestamp (datagrams only;
+ * Linux gives none on a stream), SCM_CREDENTIALS when this socket asked with
+ * SO_PASSCRED, then the passed files as new fds (SCM_RIGHTS). */
+static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
+                              int have_cred, int32_t cr_pid, uint32_t cr_uid, uint32_t cr_gid,
+                              uint64_t cr_tick,
+                              const skb_tstamp_t *ts,
+                              void **cfiles, int ncf, int truncated, int msg_trunc)
+{
+    cmsg_out_t o;
+    cmsg_out_init(&o, &m);
+    if (ts->set && s->type != SOCK_STREAM) cmsg_put_tstamp(&o, s, ts->sec, ts->nsec);
+    if (s->so_passcred && have_cred) {
+        /* as the receiver sees the sender, as Linux's scm_recv: the pid in its
+         * pid namespace (0 when the sender is not visible there), the ids in
+         * its user namespace (the overflow id when unmapped) */
+        user_namespace_t *uns = current_user_ns();
+        uint32_t cred[3] = { (uint32_t)pid_to_user((pid_t)cr_pid),   /* struct ucred */
+                             from_kuid(uns, cr_uid), from_kgid(uns, cr_gid) };
+        cmsg_put(&o, 2 /* SCM_CREDENTIALS */, cred, sizeof(cred));
+    }
+    /* SCM_PIDFD with SO_PASSPIDFD, after the credentials as in Linux: a new
+     * pidfd of the sender, or the negative errno when it is gone. The fd is
+     * made only when the whole message fits, so a cut one leaks no fd. */
+    if (s->so_passpidfd && have_cred) {
+        if (!o.ctl || o.room < sizeof(k_cmsghdr) + sizeof(int)) o.trunc = 1;
+        else {
+            int pfd = pidfd_open_since((pid_t)cr_pid, cr_tick, 0);
+            cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd));
+        }
+    }
+    if (ncf > 0) {                                       /* install fds + build cmsg */
+        process_t *p = task_current();
+        int maxfds = (o.ctl && o.room >= sizeof(k_cmsghdr))
+                   ? (int)((o.room - sizeof(k_cmsghdr)) / sizeof(int)) : 0;
+        int newfds[SKB_SCM_MAX]; int nf = 0;
+        for (int i = 0; i < ncf; i++) {
+            vfs_file_t *vf = (vfs_file_t *)cfiles[i];
+            if (p->asess && !asess_file_allowed(vf)) { vfs_file_put(vf); truncated = 1; }
+            else if (nf < maxfds) { int nfd = fd_alloc(p->fds, vf); if (nfd >= 0) newfds[nf++] = nfd; vfs_file_put(vf); }
+            else { vfs_file_put(vf); truncated = 1; }
+        }
+        if (nf > 0) cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int));
+    }
+    if (truncated) o.trunc = 1;
+    cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);
+}
+
+/* AF_UNIX: dequeue ourselves so we can coalesce stream data AND pick up any
+ * passed files (SCM_RIGHTS) the consumed skbs carry. */
+static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
+{
+    int nonblock = sock_nonblocking(fd, flags);
+    if (flags & MSG_PEEK_) {
+        /* the bytes (or the first datagram) left queued; passed descriptors and
+         * credentials come with the read that takes them */
+        int mf = 0;
+        long r = s->type == SOCK_STREAM
+               ? recvfrom_stream(s, iov, m.msg_iovlen, nonblock, NULL, NULL, 0, NULL, 1)
+               : recvfrom_dgram(s, iov, m.msg_iovlen, nonblock, flags, &mf, NULL, NULL, 0, NULL);
+        if (r >= 0 && mf && copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mf, sizeof mf) != 0) return -EFAULT;
+        return r;
+    }
+    size_t cap = 0;
+    for (uint64_t i = 0; i < m.msg_iovlen; i++) cap += (size_t)iov[i].len;
+    size_t total = 0; uint64_t iidx = 0; size_t ioff = 0;
+    /* the passed files, taken only when a message carries some (1 KB on the
+     * stack for every receive before) */
+    void **cfiles __attribute__((cleanup(kptr_put))) = NULL;
+    int ncf = 0, truncated = 0, fault = 0;
+    int have_cred = 0; int32_t cr_pid = 0; uint32_t cr_uid = 0, cr_gid = 0;
+    uint64_t cr_tick = 0;
+    skb_tstamp_t ts = { 0, 0, 0 };
+    int msg_trunc = 0;
+    size_t full = 0;   /* a cut datagram's real length */
+
+    /* a datagram socket takes one message even into no room: it waits for one
+     * (or EAGAIN), as Linux, and an empty one is how descriptors travel alone */
+    while (total < cap || (s->type != SOCK_STREAM && !have_cred)) {
+        uint64_t f = spin_lock_irq(&s->recv_lock);
+        skb_t *skb = s->recv_head;
+        if (!skb) {
+            spin_unlock_irq(&s->recv_lock, f);
+            if (total > 0) break;                       /* return what we have */
+            if (sock_at_eof(s)) return 0;               /* EOF */
+            if (nonblock) return -EAGAIN;
+            uint64_t f2 = spin_lock_irq(&s->recv_lock);
+            if (s->recv_head) { spin_unlock_irq(&s->recv_lock, f2); continue; }
+            if (sock_at_eof(s)) { spin_unlock_irq(&s->recv_lock, f2); return 0; }
+            s->recv_waiter = task_current();
+            task_sleep_unlock(&s->recv_lock, f2);
+            if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
+            continue;
+        }
+        /* Passed files stay with their own bytes: one read never spans them,
+         * or a caller sized for one message would lose the next one's. */
+        if (skb->scm_nfiles && total > 0) {
+            spin_unlock_irq(&s->recv_lock, f);
+            break;
+        }
+        s->recv_head = skb->next;
+        if (!s->recv_head) s->recv_tail = NULL;
+        spin_unlock_irq(&s->recv_lock, f);
+        unix_dequeued(s);
+        if (!have_cred) {
+            have_cred = 1;
+            cr_pid = skb->cred_pid; cr_uid = skb->cred_uid; cr_gid = skb->cred_gid;
+            cr_tick = skb->cred_tick;
+            ts.sec = skb->tstamp_sec; ts.nsec = skb->tstamp_nsec; ts.set = 1;
+        }
+
+        size_t off = 0;                                  /* scatter into iovecs */
+        while (off < skb->len && total < cap) {
+            while (iidx < m.msg_iovlen && iov[iidx].len == 0) iidx++;
+            if (iidx >= m.msg_iovlen) break;
+            size_t room = (size_t)iov[iidx].len - ioff;
+            size_t c = (skb->len - off < room) ? (size_t)(skb->len - off) : room;
+            if (copy_to_user((char *)iov[iidx].base + ioff, skb->data + off, c) != 0) {
+                fault = 1;
+                break;
+            }
+            off += c; total += c; ioff += c;
+            if (ioff == iov[iidx].len) { iidx++; ioff = 0; }
+        }
+        unix_inflight_del(skb->scm_files, skb->scm_nfiles);
+        for (int j = 0; j < skb->scm_nfiles; j++) {      /* collect fds once */
+            if (!cfiles) cfiles = kmalloc_buf(sizeof(void *) * SKB_SCM_MAX);
+            if (cfiles && ncf < SKB_SCM_MAX) cfiles[ncf++] = skb->scm_files[j];
+            else { vfs_file_put((vfs_file_t *)skb->scm_files[j]); truncated = 1; }
+        }
+        skb->scm_nfiles = 0;
+        if (off < skb->len && s->type != SOCK_STREAM) {  /* a datagram: the rest is lost */
+            msg_trunc = 1;
+            full = skb->len;
+            skb_free(skb);
+            break;
+        }
+        if (off < skb->len) {                            /* iov full mid-skb: requeue */
+            skb->data += off; skb->len -= (uint16_t)off;
+            uint64_t f2 = spin_lock_irq(&s->recv_lock);
+            skb->next = s->recv_head; s->recv_head = skb;
+            if (!s->recv_tail) s->recv_tail = skb;
+            spin_unlock_irq(&s->recv_lock, f2);
+            break;
+        }
+        skb_free(skb);
+        if (ncf > 0 || s->type != SOCK_STREAM)            /* one message per call */
+            break;
+    }
+
+    recvmsg_unix_cmsg(s, umsg, m, have_cred, cr_pid, cr_uid, cr_gid, cr_tick, &ts,
+                      cfiles, ncf, truncated, msg_trunc);
+    if (fault && !total) return -EFAULT;
+    return (long)((msg_trunc && (flags & MSG_TRUNC_)) ? full : total);
+}
+
+static long sys_recvmsg(int fd, void *umsg, int flags)
+{
+    k_msghdr m;
+    if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
+    size_t zerolen = 0; int zero32 = 0;
+    if (copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &zerolen, sizeof(zerolen)) != 0) return -EFAULT;
+    if (copy_to_user((char *)umsg + MSG_FLAGS_OFF, &zero32, sizeof(zero32)) != 0) return -EFAULT; /* msg_flags */
+    if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
+    if (m.msg_iovlen > 64) {
+        socket_t *t = fd_to_sock(fd);
+        if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;
+        m.msg_iovlen = 64;
+    }
+    k_iovec iov[64];
+    if (m.msg_iovlen &&
+        copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
+    { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
+    /* the whole message before any of it moves, as Linux's import_iovec */
+    for (uint64_t i = 0; i < m.msg_iovlen; i++)
+        if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
+
+    socket_t *s = fd_to_sock(fd);
+    if (s) { long rf = recv_flags_refused(s, flags); if (rf) return rf; }
+
+    if (s && s->domain == AF_NETLINK) {
+        return recvmsg_netlink(s, fd, flags, umsg, m, iov);
+    }
+    if (s && s->domain == AF_UNIX) {
+        if (m.msg_iovlen == 0 && s->type == SOCK_STREAM) return 0;
+        return recvmsg_unix(s, fd, flags, umsg, m, iov);
+    }
+
+    /* TCP and UDP: scattered over all the iovecs, checked above. A datagram
+     * socket takes a packet even into no room at all, and says it was cut. */
+    if (iov_total(iov, m.msg_iovlen) == 0 && (!s || s->type == SOCK_STREAM)) return 0;
+    uint32_t nl = m.msg_namelen;
+    int mflags = 0;
+    skb_tstamp_t ts = { 0, 0, 0 };
+    long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0, &ts);
+    if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
+    if (r >= 0) {
+        cmsg_out_t o;
+        cmsg_out_init(&o, &m);
+        if (ts.set && s) cmsg_put_tstamp(&o, s, ts.sec, ts.nsec);   /* UDP, TCP, raw, packet */
+        if (ts.set && s) cmsg_put_ip6(&o, s, &ts);
+        cmsg_out_done(&o, umsg, mflags);
+    }
+    return r;
+}
+
+static long sock_name6(const in6_addr_t *ip, uint16_t port, void *uaddr, uint32_t *ulen)
+{
+    sockaddr_in6_t sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_port   = htons(port);
+    sa.sin6_addr   = *ip;
+    return sock_name_put_u(uaddr, &sa, sizeof(sa), ulen);
+}
+
+/* AF_UNIX: the family, then as much of the name as was bound */
+static long sock_name_unix(const socket_t *s, void *uaddr, uint32_t *ulen)
+{
+    sockaddr_un_t su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    uint32_t pl = s ? (uint32_t)s->unix_path_len : 0;
+    if (pl > sizeof(su.sun_path)) pl = sizeof(su.sun_path);
+    if (pl) memcpy(su.sun_path, s->unix_path, pl);
+    return sock_name_put_u(uaddr, &su, (uint32_t)sizeof(su.sun_family) + pl, ulen);
+}
+
+static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, uaddrlen, 0);
+    if (s->domain == AF_UNIX) return sock_name_unix(s, uaddr, uaddrlen);
+    if (s->domain == AF_PACKET) {
+        sockaddr_ll_t a;
+        memset(&a, 0, sizeof(a));
+        a.sll_family = AF_PACKET; a.sll_protocol = s->pk_proto; a.sll_ifindex = s->pk_ifindex;
+        netdev_t *d = packet_dev(s, s->pk_ifindex);
+        if (d) { a.sll_hatype = d == &d->net_ns->lo ? 772 : 1; a.sll_halen = 6; memcpy(a.sll_addr, d->mac, 6); }
+        uint32_t kl;
+        if (!uaddrlen || copy_from_user(&kl, uaddrlen, sizeof(kl)) != 0) return -EFAULT;
+        if (sock_name_put(uaddr, &a, sizeof(a), &kl)) return -EFAULT;
+        return copy_to_user(uaddrlen, &kl, sizeof(kl)) ? -EFAULT : 0;
+    }
+    if (s->domain == AF_INET6) return sock_name6(&s->local_ip6, s->local_port, uaddr, uaddrlen);
+    if (s->v4mapped) {
+        in6_addr_t a;
+        uint32_t ip = s->local_ip ? s->local_ip : (s->remote_ip && s->dev ? s->dev->ip : 0);
+        if ((s->remote_ip >> 24) == 127 && !s->local_ip) ip = 0x7f000001;
+        if (ip) in6_set_v4mapped(&a, ip); else memset(&a, 0, sizeof(a));
+        return sock_name6(&a, s->local_port, uaddr, uaddrlen);
+    }
+    sockaddr_in_t sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(s->local_port);
+    /* bound to the wildcard: 0.0.0.0 until a peer picks the address it talks from */
+    uint32_t ip = s->local_ip ? s->local_ip : (s->remote_ip && s->dev ? s->dev->ip : 0);
+    if ((s->remote_ip >> 24) == 127 && !s->local_ip) ip = 0x7f000001;
+    sa.sin_addr   = htonl(ip);
+    return sock_name_put_u(uaddr, &sa, sizeof(sa), uaddrlen);
+}
+
+static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, addrlen, 1);
+    if (s->domain == AF_UNIX) {
+        if (!s->unix_peer) return -ENOTCONN;
+        return sock_name_unix(s->unix_peer, uaddr, addrlen);
+    }
+    /* no peer: ENOTCONN, as Linux. An unconnected UDP socket answered
+     * 0.0.0.0:0, and asyncio took its server socket for a connected one and
+     * replied with send(), which failed (test_create_datagram_endpoint) */
+    if (s->type == SOCK_RAW ? (s->domain == AF_INET && !s->remote_ip) : !s->remote_port) return -ENOTCONN;
+    if (s->domain == AF_INET6) return sock_name6(&s->remote_ip6, s->remote_port, uaddr, addrlen);
+    if (s->v4mapped) {
+        in6_addr_t a;
+        in6_set_v4mapped(&a, s->remote_ip);
+        return sock_name6(&a, s->remote_port, uaddr, addrlen);
+    }
+    sockaddr_in_t sa; memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(s->remote_port);
+    sa.sin_addr   = htonl(s->remote_ip);
+    return sock_name_put_u(uaddr, &sa, sizeof(sa), addrlen);
+}
+
+#define SO_SOL_SOCKET   1
+#define SO_REUSEADDR    2
+#define SO_TYPE         3
+#define SO_ERROR        4
+#define SO_SNDBUF       7
+#define SO_RCVBUF       8
+#define SO_KEEPALIVE    9
+#define SO_NO_CHECK     11
+#define SO_REUSEPORT   15
+#define SO_RCVTIMEO    20
+#define SO_SNDTIMEO    21
+#define SO_ACCEPTCONN  30
+#define SO_PROTOCOL    38
+#define SO_DOMAIN      39
+#define SO_BINDTODEVICE 25
+#define SO_BINDTOIFINDEX 62
+#define SO_IPPROTO_TCP  6
+#define SO_TCP_NODELAY  1
+#define SO_TCP_INFO    11
+/* options accepted as no-ops: settable but with no behavioral effect here.
+ * Returning success (not ENOPROTOOPT) matches Linux for these known opts. */
+#define SO_DONTROUTE    5
+#define SO_BROADCAST    6
+#define SO_LINGER      13
+#define SO_PASSCRED    16
+#define SO_PEERGROUPS  59   /* the peer's supplementary groups (AF_UNIX) */
+#define SO_PASSPIDFD   76   /* recvmsg gives the sender as a pidfd (SCM_PIDFD) */
+#define SO_PEERPIDFD   77   /* a pidfd of the peer (AF_UNIX) */
+#define SO_PRIORITY    12
+#define SO_BSDCOMPAT   14
+#define SO_OOBINLINE   10
+/* receive timestamps: the _OLD numbers carry the arch's timeval/timespec,
+ * the _NEW ones two 64-bit fields (same numbers on every arch here) */
+#define SO_TIMESTAMP_OLD    29
+#define SO_TIMESTAMPNS_OLD  35
+#define SO_TIMESTAMP_NEW    63
+#define SO_TIMESTAMPNS_NEW  64
+
+/* As Linux's sock_set_timestamp: on, SO_TIMESTAMP* chooses the timeval form
+ * and SO_TIMESTAMPNS* the timespec one, _NEW the 64-bit layout; off, any of
+ * the four clears them all. */
+static void sock_set_tstamp(socket_t *s, int opt, int on)
+{
+	if (!on) { s->so_tstamp = 0; return; }
+	int ns = opt == SO_TIMESTAMPNS_OLD || opt == SO_TIMESTAMPNS_NEW;
+	int nw = opt == SO_TIMESTAMP_NEW || opt == SO_TIMESTAMPNS_NEW;
+	s->so_tstamp = (uint8_t)(SO_TS_ON | (ns ? SO_TS_NS : 0) | (nw ? SO_TS_NEW : 0));
+}
+
+/* As Linux's sock_getsockopt: each name answers 1 only for its own form */
+static int sock_get_tstamp(const socket_t *s, int opt)
+{
+	int on = (s->so_tstamp & SO_TS_ON) != 0, ns = (s->so_tstamp & SO_TS_NS) != 0;
+	int nw = (s->so_tstamp & SO_TS_NEW) != 0;
+	switch (opt) {
+	case SO_TIMESTAMP_OLD:   return on && !nw && !ns;
+	case SO_TIMESTAMPNS_OLD: return ns && !nw;
+	case SO_TIMESTAMP_NEW:   return on && nw;
+	default:                 return ns && nw;   /* SO_TIMESTAMPNS_NEW */
+	}
+}
+
+/* REaOS-native firewall control: a setsockopt level whose option value is one
+ * filter command line ("drop tcp dport 9999", "flush"); getsockopt renders the
+ * current ruleset. Any socket fd works — the ruleset is global, not per-socket. */
+#define SOL_REAOS_FILTER 0x52414e58   /* 'RANX' */
+#define NF_RULE          1
+
+struct k_timeval { int64_t tv_sec; int64_t tv_usec; };
+
+/* SO_RCVTIMEO/SO_SNDTIMEO take the arch's struct timeval (two longs: 8 bytes
+ * on a 32-bit arch); the _NEW numbers take two 64-bit fields everywhere,
+ * which a 32-bit libc with a 64-bit time_t tries first (musl on MIPS). 1 for
+ * the receive timeout, 2 for the send one, 0 neither; *wide: 64-bit fields. */
+#define SO_RCVTIMEO_NEW 66
+#define SO_SNDTIMEO_NEW 67
+static int timeo_opt(int lv, int opt, int *wide)
+{
+	if (lv != SO_SOL_SOCKET) return 0;
+	*wide = opt == SO_RCVTIMEO_NEW || opt == SO_SNDTIMEO_NEW;
+	if (opt == SO_RCVTIMEO || opt == SO_RCVTIMEO_NEW) return 1;
+	if (opt == SO_SNDTIMEO || opt == SO_SNDTIMEO_NEW) return 2;
+	return 0;
+}
+
+static uint32_t tv_to_ticks(const struct k_timeval *tv)
+{
+	return (uint32_t)((uint64_t)tv->tv_sec * TIMER_HZ +
+	                  (uint64_t)tv->tv_usec * TIMER_HZ / 1000000);
+}
+
+/* A TCP or UDP socket: the one whose levels are checked as Linux does. Raw,
+ * ICMP and packet sockets keep their own levels (SOL_RAW, ICMPV6, ...),
+ * accepted as before. */
+static int sockopt_strict(socket_t *s)
+{
+	if (s->domain != AF_INET && s->domain != AF_INET6) return 0;
+	return s->type == SOCK_STREAM || (s->type == SOCK_DGRAM && (s->proto == 0 || s->proto == 17));
+}
+
+/* Levels an inet socket answers to: SOL_SOCKET, IP (and IPv6 on an IPv6
+ * socket), and its own protocol, TCP for a stream, UDP for a datagram. */
+static int sockopt_level_ok(socket_t *s, int lv)
+{
+	if (lv == SO_SOL_SOCKET || lv == 0 /* IPPROTO_IP */) return 1;
+	if (lv == 41 /* IPPROTO_IPV6 */) return s->domain == AF_INET6 || s->v4mapped;   /* an IPv6 socket on IPv4 still */
+	if (lv == SO_IPPROTO_TCP) return s->type == SOCK_STREAM;
+	if (lv == 17 /* IPPROTO_UDP */) return s->type == SOCK_DGRAM;
+	return 0;
+}
+
+/* IPV6_ADDRFORM, as Linux: an IPv6 TCP or UDP socket connected to an IPv4
+ * peer (v4-mapped) becomes an AF_INET socket, its names reported as
+ * sockaddr_in from then on. Only to AF_INET (EINVAL), not a raw socket
+ * (ENOPROTOOPT), one already IPv4 is EBUSY, unconnected ENOTCONN, a peer that
+ * is not IPv4 or a v6only socket EADDRNOTAVAIL. It was ENOPROTOOPT (LTP
+ * connect02). */
+static long sock_ipv6_addrform(socket_t *s, int v)
+{
+	if (v != AF_INET) return -EINVAL;
+	if (s->type != SOCK_STREAM && s->type != SOCK_DGRAM) return -ENOPROTOOPT;
+	if (s->domain == AF_INET && !s->v4mapped) return -EBUSY;
+	int connected = s->type == SOCK_STREAM ? s->tcp_state == TCP_ESTABLISHED : s->remote_port != 0;
+	if (!connected) return -ENOTCONN;
+	if (s->v6only || !s->v4mapped) return -EADDRNOTAVAIL;
+	s->domain = AF_INET;
+	s->v4mapped = 0;
+	return 0;
+}
+
+/* An option name that exists at its level: Linux's numbering, the ones the
+ * switch below keeps and those accepted with no effect. */
+static int sockopt_known(socket_t *s, int lv, int opt)
+{
+	(void)s;
+	switch (lv) {
+	case SO_SOL_SOCKET:  return opt >= 1 && opt <= 80;
+	case 0:              return opt >= 1 && opt <= 52;      /* IP_TOS .. IP_LOCAL_PORT_RANGE */
+	case 41:             return opt >= 1 && opt <= 80;      /* IPV6_* */
+	case SO_IPPROTO_TCP: return opt == SO_TCP_NODELAY || (opt >= 4 && opt <= 6);
+	case 17:             return opt == 1 || (opt >= 100 && opt <= 104);   /* UDP_CORK, UDP_ENCAP..UDP_GRO */
+	}
+	return 0;
+}
+
+/* SO_BINDTODEVICE / SO_BINDTOIFINDEX: the socket sends only through that
+ * device, choosing among the device's routes (`ping -I wlan0`); "" or 0
+ * unbinds. As Linux since 5.7: anyone may bind a socket that is not bound yet
+ * (it only narrows its own sending; systemd-resolved binds its stub to lo as
+ * an unprivileged user), changing a binding takes CAP_NET_RAW. Received
+ * packets are not filtered by device. */
+static long sock_bind_dev(socket_t *s, netdev_t *d)
+{
+	if (s->bound_dev && !net_cap_ok(CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
+	s->bound_dev = d;
+	if (d) s->dev = d;
+	return 0;
+}
+
+static long sock_bind_to_index(socket_t *s, const void *val, uint32_t len)
+{
+	int idx = 0;
+	if (len < sizeof(int)) return -EINVAL;
+	if (copy_from_user(&idx, val, sizeof(int)) != 0) return -EFAULT;
+	if (idx < 0) return -EINVAL;
+	if (!idx) return sock_bind_dev(s, NULL);
+	netdev_t *d;
+	for (int i = 0; (d = net_dev(i)); i++)
+		if (net_ifindex(d) == idx) return sock_bind_dev(s, d);
+	return -ENODEV;
+}
+
+static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
+{
+	char name[IFNAMSIZ];
+	memset(name, 0, sizeof(name));
+	if (len > IFNAMSIZ - 1) len = IFNAMSIZ - 1;
+	if (len && copy_from_user(name, val, len) != 0) return -EFAULT;
+	if (!name[0]) return sock_bind_dev(s, NULL);
+	netdev_t *d;
+	for (int i = 0; (d = net_dev(i)); i++)
+		if (strcmp(d->name, name) == 0) break;
+	if (!d) return -ENODEV;
+	return sock_bind_dev(s, d);
+}
+
+/* SOL_NETLINK options take an int; those netlink.c does not handle are
+ * accepted with no effect */
+static long sockopt_netlink(socket_t *s, int opt, const void *val, uint32_t len)
+{
+	int v = 0;
+	if (len < sizeof(int)) return -EINVAL;
+	if (!val || copy_from_user(&v, val, sizeof(int)) != 0) return -EFAULT;
+	long r = netlink_setsockopt(s, opt, v);
+	return r == 1 ? 0 : r;
+}
+
+/* The ICMPv6 type filter (RFC 3542 3.2): a set bit blocks its type. Only a raw
+ * ICMPv6 socket has one (another raw socket EOPNOTSUPP, the rest
+ * ENOPROTOOPT); a shorter value sets that much of it, a longer the 32 bytes,
+ * as Linux. */
+static long icmp6_filter_set(socket_t *s, int opt, const void *val, uint32_t len)
+{
+	if (s->type != SOCK_RAW) return -ENOPROTOOPT;
+	if (s->proto != IPPROTO_ICMPV6) return -EOPNOTSUPP;
+	if (opt != 1 /* ICMP6_FILTER */) return -ENOPROTOOPT;
+	if (len > sizeof(s->icmp6_filt)) len = sizeof(s->icmp6_filt);
+	uint32_t f[8];
+	memcpy(f, s->icmp6_filt, sizeof(f));
+	if (len && (!val || copy_from_user(f, val, len) != 0)) return -EFAULT;
+	uint64_t fl = spin_lock_irq(&gsock_lock);   /* delivery reads it under this */
+	memcpy(s->icmp6_filt, f, sizeof(f));
+	spin_unlock_irq(&gsock_lock, fl);
+	return 0;
+}
+
+static long icmp6_filter_get(socket_t *s, int opt, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->type != SOCK_RAW) return -ENOPROTOOPT;
+	if (s->proto != IPPROTO_ICMPV6) return -EOPNOTSUPP;
+	if (opt != 1 /* ICMP6_FILTER */) return -ENOPROTOOPT;
+	uint32_t n = ulen < sizeof(s->icmp6_filt) ? ulen : (uint32_t)sizeof(s->icmp6_filt);
+	if ((n && copy_to_user(val, s->icmp6_filt, n) != 0) || copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+	return 0;
+}
+
+/* IPv6 int options with an effect (RFC 3542, ipv6(7)): 0 or -errno when
+ * handled, 1 when opt is not one of them. The hop limits take -1 (the
+ * default) to 255; IPV6_MULTICAST_LOOP 0 or 1; IPV6_MULTICAST_IF an
+ * interface or 0. */
+static long ipv6_int_setopt(socket_t *s, int opt, int iv)
+{
+	switch (opt) {
+	case 16: case 18:   /* IPV6_UNICAST_HOPS, IPV6_MULTICAST_HOPS */
+		if (iv < -1 || iv > 255) return -EINVAL;
+		if (opt == 16) s->ip6_uhops = (int16_t)(iv + 1); else s->ip6_mhops = (int16_t)(iv + 1);
+		return 0;
+	case 17:            /* IPV6_MULTICAST_IF */
+		if (s->type == SOCK_STREAM) return -ENOPROTOOPT;
+		if (iv && !net_dev_by_index(iv)) return -ENODEV;
+		s->ip6_mcast_if = iv;
+		return 0;
+	case 19:            /* IPV6_MULTICAST_LOOP */
+		if (iv != 0 && iv != 1) return -EINVAL;
+		s->ip6_mloop_off = !iv;
+		return 0;
+	case 49: s->ip6_recvpktinfo = iv ? 1 : 0; return 0;    /* IPV6_RECVPKTINFO */
+	case 51: s->ip6_recvhoplimit = iv ? 1 : 0; return 0;   /* IPV6_RECVHOPLIMIT */
+	}
+	return 1;
+}
+
+/* Their values read back: 1 when opt is not one of them. A hop limit not set
+ * reads as Linux's default, 1 for multicast, the device's for unicast. */
+static int ipv6_int_getopt(const socket_t *s, int opt, int *out)
+{
+	switch (opt) {
+	case 16: *out = s->ip6_uhops ? s->ip6_uhops - 1 : s->dev ? s->dev->ip6_cnf.hop_limit : 64; return 0;
+	case 18: *out = s->ip6_mhops ? s->ip6_mhops - 1 : 1; return 0;
+	case 17: *out = s->ip6_mcast_if; return 0;
+	case 19: *out = !s->ip6_mloop_off; return 0;
+	case 49: *out = s->ip6_recvpktinfo; return 0;
+	case 51: *out = s->ip6_recvhoplimit; return 0;
+	}
+	return 1;
+}
+
+/* IPPROTO_IPV6 and IPPROTO_ICMPV6 options of an IPv6 socket that have an
+ * effect: 0 or -errno when handled, 1 when opt is not one of them. */
+static long sockopt_ipv6(socket_t *s, int lv, int opt, const void *val, uint32_t len)
+{
+	if (lv == 58 /* IPPROTO_ICMPV6 */) return icmp6_filter_set(s, opt, val, len);
+	if (opt == 20 || opt == 21) return ipv6_membership(s, opt, val, len);   /* IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP */
+	int iv;
+	int out;
+	if (ipv6_int_getopt(s, opt, &out) != 0) return 1;   /* not one of the int options below */
+	if (len < sizeof(int)) return -EINVAL;
+	if (!val || copy_from_user(&iv, val, sizeof(int)) != 0) return -EFAULT;
+	return ipv6_int_setopt(s, opt, iv);
+}
+
+/* The options a socket family keeps at its own levels: 0 or -errno when
+ * handled, 1 when they are not its. */
+static long sockopt_family(socket_t *s, int lv, int opt, const void *val, uint32_t len)
+{
+	/* SOL_NETLINK: multicast group membership (kernel/net/netlink.c) */
+	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */) return sockopt_netlink(s, opt, val, len);
+	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
+	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */) return packet_setsockopt(s, opt, val, len);
+	if (s->domain == AF_INET6 && (lv == 41 || lv == 58)) return sockopt_ipv6(s, lv, opt, val, len);
+	return 1;
+}
+
+static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t len)
+{
+	socket_t *s = fd_to_sock(fd);
+	if (!s) return sock_fd_err(fd); /* EBADF */
+
+	if (lv == SOL_REAOS_FILTER && opt == NF_RULE) {
+		if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
+		char line[160];
+		if (!val || len == 0 || len >= sizeof(line)) return -EINVAL;
+		if (copy_from_user(line, val, len) != 0) return -EFAULT;
+		if (len > 4 && !memcmp(line, "nat ", 4)) return nat_ctl_line(line, len);   /* masquerade */
+		return nf_ctl_set(line, len);
+	}
+
+	/* a device name, not an int: before the level and int checks below */
+	if (lv == SO_SOL_SOCKET && (opt == SO_BINDTODEVICE || opt == SO_BINDTOIFINDEX))
+		return opt == SO_BINDTODEVICE ? sock_bind_to_device(s, val, len) : sock_bind_to_index(s, val, len);
+
+	/* classic BPF socket filters: packet sockets run them (kernel/net/packet.c) */
+	if (lv == SO_SOL_SOCKET && (opt == 26 || opt == 27 || opt == 44))
+		return sock_filter_setopt(s, opt, val, len);
+
+	/* a family's own levels first (netlink, packet, IPv6) */
+	{ long r = sockopt_family(s, lv, opt, val, len); if (r != 1) return r; }
+
+	/* the level is the protocol's to answer first: AF_UNIX knows only
+	 * SOL_SOCKET; inet knows its own and IP's, and nothing else (Linux) */
+	if (lv != SO_SOL_SOCKET && s->domain == AF_UNIX) return -EOPNOTSUPP;
+	if (lv != SO_SOL_SOCKET && sockopt_strict(s) && !sockopt_level_ok(s, lv)) return -ENOPROTOOPT;
+
+	/* an int option's value is an int: shorter is EINVAL, unreadable EFAULT */
+	int iv = 0;
+	int wide = 0, timeo = timeo_opt(lv, opt, &wide);
+	if (timeo) {
+		struct k_timeval tv = {0, 0};
+		if (wide) {
+			if (len < sizeof(tv)) return -EINVAL;
+			if (!val || copy_from_user(&tv, val, sizeof(tv)) != 0) return -EFAULT;
+		} else {
+			long o[2];
+			if (len < sizeof(o)) return -EINVAL;
+			if (!val || copy_from_user(o, val, sizeof(o)) != 0) return -EFAULT;
+			tv.tv_sec = o[0]; tv.tv_usec = o[1];
+		}
+		if (tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EDOM;   /* Linux sock_set_timeout */
+		uint32_t t = tv.tv_sec < 0 ? 0 : tv_to_ticks(&tv);           /* negative: no timeout */
+		if (timeo == 1) s->rcv_timeo = t; else s->snd_timeo = t;
+		return 0;
+	}
+	if (lv == SO_SOL_SOCKET && opt == SO_LINGER) {   /* struct linger: two ints */
+		int l[2];
+		if (len < sizeof(l)) return -EINVAL;
+		if (!val || copy_from_user(l, val, sizeof(l)) != 0) return -EFAULT;
+		s->so_linger_on = l[0] ? 1 : 0;
+		s->so_linger_secs = l[1] < 0 ? 0 : l[1];   /* kept; close does not wait here */
+		return 0;
+	}
+	if (sockopt_known(s, lv, opt)) {
+		if (len < sizeof(int)) return -EINVAL;
+		if (!val || copy_from_user(&iv, val, sizeof(int)) != 0) return -EFAULT;
+	}
+
+	if (lv == SO_SOL_SOCKET) {
+		switch (opt) {
+		case SO_REUSEADDR:  s->so_reuseaddr = iv ? 1 : 0; return 0;
+		case SO_REUSEPORT:  s->so_reuseport = iv ? 1 : 0; return 0;
+		case SO_KEEPALIVE:  s->so_keepalive = iv ? 1 : 0; return 0;
+		case SO_NO_CHECK:   s->so_no_check = iv ? 1 : 0; return 0;   /* UDP goes without a checksum here anyway */
+		case SO_RCVBUF:     /* past the limit only with SO_RCVBUFFORCE (Linux) */
+			s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv > (int)SOCK_RCVBUF_MAX ? (int)SOCK_RCVBUF_MAX : iv); return 0;
+		case SO_SNDBUF:     s->so_sndbuf = (uint32_t)(iv < 0 ? 0 : iv); return 0;
+		case 32: case 33:   /* SO_SNDBUFFORCE, SO_RCVBUFFORCE: past the limits, for the admin */
+			if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
+			if (opt == 32) s->so_sndbuf = (uint32_t)(iv < 0 ? 0 : iv);
+			else           s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv);
+			return 0;
+		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
+			return -ENOPROTOOPT;   /* read-only */
+		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
+		case SO_PASSPIDFD:  s->so_passpidfd = iv ? 1 : 0; return 0;
+		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
+		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
+			sock_set_tstamp(s, opt, iv != 0); return 0;
+		case SO_OOBINLINE:  s->so_oobinline = iv ? 1 : 0; return 0;   /* kept, no effect here */
+		case SO_BROADCAST:  s->so_broadcast = iv ? 1 : 0; return 0;
+		case SO_DONTROUTE:  s->so_dontroute = iv ? 1 : 0; return 0;
+		case SO_PRIORITY:   s->so_priority = iv; return 0;
+		case SO_BSDCOMPAT:
+			return 0;     /* known but no behavioral effect here */
+		default:
+			return -ENOPROTOOPT;
+		}
+	} else if (lv == SO_IPPROTO_TCP) {
+		if (opt == SO_TCP_NODELAY) { s->tcp_nodelay = iv ? 1 : 0; return 0; }
+		/* TCP_KEEPIDLE/KEEPINTVL/KEEPCNT: keepalive timing, accepted (Chromium
+		 * sets them on every connection and logs ENOPROTOOPT) */
+		if (opt >= 4 && opt <= 6) return iv > 0 ? 0 : -22;
+		return -ENOPROTOOPT;
+	}
+	if (lv == 0 /* IPPROTO_IP */ && (opt == 35 || opt == 36 || opt == 42 || opt == 45))
+		return ip_membership(s, opt, val, len);
+	if (lv == 0 /* IPPROTO_IP */ && (opt == 15 /* IP_FREEBIND */ || opt == 19 /* IP_TRANSPARENT */)) {
+		if (opt == 19 && iv && !net_cap_ok(CAP_NET_ADMIN)) return -EPERM;   /* Linux: CAP_NET_RAW or ADMIN */
+		s->ip_freebind = iv ? 1 : 0;
+		return 0;
+	}
+	if (lv == 41 /* IPPROTO_IPV6 */ && opt == 1 /* IPV6_ADDRFORM */)
+		return sock_ipv6_addrform(s, iv);
+	if (lv == 41 /* IPPROTO_IPV6 */ && opt == 26 /* IPV6_V6ONLY */) {
+		if (s->domain != AF_INET6) return -EINVAL;
+		s->v6only = iv ? 1 : 0;
+		return 0;
+	}
+	/* IP, IPv6 and UDP options in their ranges (ttl, multicast, pktinfo,
+	 * UDP_CORK..UDP_GRO): accepted with no effect; the rest is unknown */
+	return sockopt_known(s, lv, opt) || !sockopt_strict(s) ? 0 : -ENOPROTOOPT;
+}
+
+/* SO_PROTOCOL: what the socket is, for a program handed its fd (inetd, socket
+ * activation, CPython's socket(fileno=)); the real protocol when socket() was
+ * given 0 */
+static int sock_protocol(const socket_t *s)
+{
+	if (s->proto || (s->domain != AF_INET && s->domain != AF_INET6)) return s->proto;
+	return s->type == SOCK_STREAM ? 6 /* IPPROTO_TCP */
+	     : s->type == SOCK_DGRAM  ? 17 /* IPPROTO_UDP */ : 0;
+}
+
+/* the SOL_SOCKET options whose value is a struct (timeouts, linger): 0 or
+ * -errno when answered, 1 when opt is not one of them */
+static long sockopt_get_struct(socket_t *s, int lv, int opt, void *val, uint32_t ulen, void *len)
+{
+	int wide = 0, timeo = timeo_opt(lv, opt, &wide);
+	if (timeo) {
+		uint32_t t = timeo == 1 ? s->rcv_timeo : s->snd_timeo;
+		struct k_timeval tv;
+		tv.tv_sec  = t / TIMER_HZ;
+		tv.tv_usec = (int64_t)(t % TIMER_HZ) * 1000000 / TIMER_HZ;
+		long o[2] = { (long)tv.tv_sec, (long)tv.tv_usec };
+		const void *src = wide ? (const void *)&tv : (const void *)o;
+		uint32_t n = wide ? (uint32_t)sizeof(tv) : (uint32_t)sizeof(o);
+		uint32_t cp = ulen < n ? ulen : n;
+		if (cp && copy_to_user(val, src, cp) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+	if (lv == SO_SOL_SOCKET && opt == SO_LINGER) {
+		int l[2] = { s->so_linger_on, s->so_linger_secs };
+		uint32_t n = sizeof(l), cp = ulen < n ? ulen : n;
+		if (cp && copy_to_user(val, l, cp) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+	return 1;
+}
+
+/* NETLINK_LIST_MEMBERSHIPS: the joined groups as a bit array of u32s, as many
+ * as fit; the length written back is the whole array's (REaOS has 32 groups: 4
+ * bytes; none before any is joined, as Linux allocates the array on the
+ * first), so a length of 0 and no buffer ask for the size. systemd-networkd
+ * and resolved ask so and stopped at EFAULT. */
+static long netlink_list_memberships(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	uint32_t g = s->nl_groups, need = g ? sizeof(uint32_t) : 0;
+	if (need && ulen >= need && (!val || copy_to_user(val, &g, need) != 0)) return -EFAULT;
+	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
+}
+
+/* SO_PEERCRED: the peer's pid, uid and gid as of connect or socketpair */
+static long sock_peercred_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX) return -ENOPROTOOPT;
+	/* unconnected: Linux answers pid 0, uid and gid -1, not an error */
+	struct { int32_t pid; uint32_t uid, gid; } uc = { 0, 0xffffffffu, 0xffffffffu };
+	if (s->pc_set) {
+		uc.pid = (int32_t)pid_to_user((pid_t)s->pc.pid);
+		uc.uid = from_kuid(current_user_ns(), s->pc.uid);
+		uc.gid = from_kgid(current_user_ns(), s->pc.gid);
+	}
+	uint32_t cp = ulen < sizeof(uc) ? ulen : sizeof(uc);
+	if (cp && copy_to_user(val, &uc, cp) != 0) return -EFAULT;
+	uint32_t rl = sizeof(uc);
+	if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
+	return 0;
+}
+
+/* SO_PEERGROUPS: the peer's supplementary groups as they were when the
+ * connection was made, each as the reader's user namespace numbers it (Linux's
+ * groups_to_user). ENODATA with no peer (an unconnected or non-unix socket). A
+ * buffer too short for all of them gets nothing: ERANGE, with the length
+ * needed written back, which is how sd-bus and glib size theirs. */
+static long sock_peergroups_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX || !s->pc_set) return -ENODATA;
+	uint32_t need = (uint32_t)s->pc.ngroups * sizeof(uint32_t);
+	if (ulen < need) return copy_to_user(len, &need, sizeof need) ? -EFAULT : -ERANGE;
+	user_namespace_t *ns = current_user_ns();
+	for (uint32_t i = 0; i < s->pc.ngroups; i++) {
+		uint32_t g = from_kgid(ns, s->pc.groups[i]);
+		if (copy_to_user((uint32_t *)val + i, &g, sizeof g) != 0) return -EFAULT;
+	}
+	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
+}
+
+/* SO_PEERPIDFD: a new pidfd of the peer process, as Linux 6.5. sd-bus asks
+ * it to know its peer for sure even after the pid is reused. ENODATA with no
+ * peer, ESRCH once the peer is gone. Linux copies at most an int and makes the
+ * fd whatever the length. */
+static long sock_peerpidfd_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX || !s->pc_set) return -ENODATA;
+	int pfd = pidfd_open_since((pid_t)s->pc.pid, s->pc.tick, 0);
+	if (pfd < 0) return pfd;
+	uint32_t cp = ulen < sizeof(int) ? ulen : sizeof(int);
+	if ((cp && copy_to_user(val, &pfd, cp) != 0) || copy_to_user(len, &cp, sizeof(cp)) != 0) {
+		sys_close(pfd);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+/* SO_COOKIE: made on first ask, never 0, never reused (one counter) */
+static long sock_cookie_get(socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	static uint64_t cookie_next;
+	if (ulen < sizeof(uint64_t)) return -EINVAL;
+	uint64_t c = __atomic_load_n(&s->cookie, __ATOMIC_ACQUIRE);
+	if (!c) {
+		uint64_t mine = __atomic_add_fetch(&cookie_next, 1, __ATOMIC_ACQ_REL);
+		uint64_t zero = 0;
+		c = __atomic_compare_exchange_n(&s->cookie, &zero, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? mine : zero;
+	}
+	uint32_t n = sizeof(c);
+	if (copy_to_user(val, &c, n) != 0 || copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+	return 0;
+}
+
+static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
+{
+	socket_t *s = fd_to_sock(fd);
+	if (!s) return sock_fd_err(fd);            /* EBADF */
+	if (!len) return -EFAULT;
+
+	uint32_t ulen;
+	if (copy_from_user(&ulen, len, sizeof(ulen)) != 0) return -EFAULT;
+	/* SO_GET_FILTER with a length of 0 asks only for the count: no buffer then */
+	if (s->domain == AF_PACKET && lv == SO_SOL_SOCKET && opt == 26)
+		return sock_filter_getopt(s, val, len, ulen);
+	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */ && opt == 9)
+		return netlink_list_memberships(s, val, len, ulen);
+	if (lv == SO_SOL_SOCKET && opt == SO_PEERGROUPS)   /* a short buffer, even NULL, learns the size */
+		return (int32_t)ulen < 0 ? -EINVAL : sock_peergroups_get(s, val, len, ulen);
+	if (!val) return -EFAULT;
+	if ((int32_t)ulen < 0) return -EINVAL;
+	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
+		return packet_getsockopt(s, opt, val, len, ulen);
+	/* a level the socket's protocol does not know is EOPNOTSUPP here (it is
+	 * ENOPROTOOPT for setsockopt: Linux's own asymmetry) */
+	if (lv != SO_SOL_SOCKET && lv != SOL_REAOS_FILTER &&
+	    (s->domain == AF_UNIX || (sockopt_strict(s) && !sockopt_level_ok(s, lv))))
+		return -EOPNOTSUPP;
+
+	if (lv == SO_IPPROTO_TCP && opt == SO_TCP_INFO) {
+		if (s->type != SOCK_STREAM) return -ENOPROTOOPT;
+		uint8_t info[96];
+		uint32_t n = tcp_get_info(s, info, ulen < sizeof(info) ? ulen : sizeof(info));
+		if (n && copy_to_user(val, info, n) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+
+	if (lv == SOL_REAOS_FILTER && opt == NF_RULE) {
+		if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
+		/* 64 rules, the policies and the counters fit */
+		char *tmp = kmalloc(4096);
+		if (!tmp) return -ENOMEM;
+		int n = nf_ctl_dump(tmp, 4096);
+		uint32_t cp = ulen < (uint32_t)n ? ulen : (uint32_t)n;
+		int bad = cp && copy_to_user(val, tmp, cp) != 0;
+		kfree(tmp);
+		if (bad) return -EFAULT;
+		uint32_t rn = (uint32_t)n;
+		if (copy_to_user(len, &rn, sizeof(rn)) != 0) return -EFAULT;
+		return 0;
+	}
+
+	if (lv == SO_SOL_SOCKET && opt == 17 /* SO_PEERCRED */) return sock_peercred_get(s, val, len, ulen);
+
+	if (lv == SO_SOL_SOCKET && opt == SO_PEERPIDFD) return sock_peerpidfd_get(s, val, len, ulen);
+
+	/* SO_COOKIE (57): the socket's 64-bit identity, as Linux's sock_gen_cookie
+	 * (made on first use, unique for the boot). systemd 262 asks it of every
+	 * connected stream (journald, varlink services such as nsresourced) and
+	 * stopped at ENOPROTOOPT ("Failed to get cookie of connected stream"). */
+	if (lv == SO_SOL_SOCKET && opt == 57) return sock_cookie_get(s, val, len, ulen);
+
+	if (lv == SO_SOL_SOCKET && opt == SO_BINDTODEVICE) {
+		const char *name = s->bound_dev ? s->bound_dev->name : "";
+		uint32_t n = s->bound_dev ? (uint32_t)strlen(name) + 1 : 0;
+		if (ulen < n) return -EINVAL;
+		if (n && copy_to_user(val, name, n) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+
+	long sr = sockopt_get_struct(s, lv, opt, val, ulen, len);
+	if (sr != 1) return sr;
+	if (lv == 58 /* IPPROTO_ICMPV6 */ && s->domain == AF_INET6) return icmp6_filter_get(s, opt, val, len, ulen);
+
+	int out;
+	if (lv == SO_SOL_SOCKET) {
+		switch (opt) {
+		case SO_TYPE:       out = s->unix_seqpacket ? 5 /* SOCK_SEQPACKET */ : s->type; break;
+		case SO_ERROR:      out = arch_errno_value(s->so_error); s->so_error = 0;
+		                    s->connect_inprog = 0; break;  /* read-and-clear */
+		case SO_ACCEPTCONN: out = (s->tcp_state == TCP_LISTEN); break;
+		case SO_DOMAIN:     out = s->domain; break;
+		case SO_PROTOCOL:   out = sock_protocol(s); break;
+		case SO_RCVBUF:     out = (int)s->so_rcvbuf; break;
+		case SO_SNDBUF:     out = (int)s->so_sndbuf; break;
+		case SO_REUSEADDR:  out = s->so_reuseaddr; break;
+		case SO_REUSEPORT:  out = s->so_reuseport; break;
+		case SO_KEEPALIVE:  out = s->so_keepalive; break;
+		case SO_NO_CHECK:   out = s->so_no_check; break;
+		case SO_PASSCRED:   out = s->so_passcred; break;
+		case SO_PASSPIDFD:  out = s->so_passpidfd; break;
+		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
+		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
+		                    out = sock_get_tstamp(s, opt); break;
+		case SO_OOBINLINE:  out = s->so_oobinline; break;
+		case SO_BROADCAST:  out = s->so_broadcast; break;
+		case SO_DONTROUTE:  out = s->so_dontroute; break;
+		case SO_PRIORITY:   out = s->so_priority; break;
+		default:            return -ENOPROTOOPT;
+		}
+	} else if (lv == SO_IPPROTO_TCP) {
+		if (opt == SO_TCP_NODELAY) out = s->tcp_nodelay;
+		else return -ENOPROTOOPT;
+	} else if (lv == 41 && opt == 26 && (s->domain == AF_INET6 || s->v4mapped)) {
+		out = s->v6only;
+	} else if (lv == 41 && s->domain == AF_INET6 && ipv6_int_getopt(s, opt, &out) == 0) {
+		/* out set */
+	} else {
+		return -ENOPROTOOPT;
+	}
+
+	uint32_t cp = ulen < sizeof(int) ? ulen : sizeof(int);
+	if (cp && copy_to_user(val, &out, cp) != 0) return -EFAULT;
+	uint32_t rl = sizeof(int);
+	if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
+	return 0;
+}
+
+static long sys_listen(int fd, int bl)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
+    if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
+    /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
+    unix_cred_take(&s->own);
+    if (s->domain == AF_UNIX) {
+        s->backlog   = sock_backlog_of(bl);
+        s->tcp_state = TCP_LISTEN;
+        return 0;
+    }
+    /* never bound: Linux binds it to the wildcard and a free port (inet_autobind) */
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EADDRINUSE;
+    return tcp_listen(s, bl);
+}
+
+static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
+{
+    process_t *lp = task_current();
+    vfs_file_t *lf = fd_get(lp->fds, fd);
+    if (fl & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
+    if (!lf) return -EBADF;
+    if (!lf->inode || lf->inode->fops != &sock_fops) return -ENOTSOCK;
+    socket_t *ls = (socket_t *)lf->inode->priv;
+    /* a datagram socket has no connections to accept: EOPNOTSUPP, as Linux
+     * (LTP accept01 got EINVAL); an AF_UNIX seqpacket one does */
+    if (ls->type == SOCK_DGRAM && !ls->unix_seqpacket) return -EOPNOTSUPP;
+    if (ls->tcp_state != TCP_LISTEN) return -EINVAL;
+    int nonblock = (lf->flags & O_NONBLOCK) ? 1 : 0;
+
+    /* wait for a completed connection: the enqueue (tcp_input, unix connect)
+     * happens under recv_lock and wakes accept_wq after, and sleep_on_locked
+     * joins the queue before dropping recv_lock, so no wakeup is lost. Every
+     * waiter wakes; the ones that find the queue empty again sleep again. */
+    uint64_t af = spin_lock_irq(&ls->recv_lock);
+    while (!ls->accept_head) {
+        if (nonblock) { spin_unlock_irq(&ls->recv_lock, af); return -EAGAIN; }
+        sleep_on_locked(&ls->accept_wq, &ls->recv_lock, af);
+        if (task_has_actionable_signal()) return -EINTR;
+        af = spin_lock_irq(&ls->recv_lock);
+    }
+    /* dequeue under the lock — the net RX thread enqueues under it concurrently */
+    socket_t *ns = sock_acceptq_take_locked(ls);
+    spin_unlock_irq(&ls->recv_lock, af);
+    if (ls->domain == AF_UNIX) wake_up(&ls->accept_wq);   /* a connect() waiting for room */
+
+    /* fill peer addr if requested */
+    long nr = 0;
+    if (ua) {
+        if (ls->domain == AF_UNIX) {
+            nr = sock_name_unix(NULL, ua, al);
+        } else if (ns->v4mapped) {
+            in6_addr_t a;
+            in6_set_v4mapped(&a, ns->remote_ip);
+            nr = sock_name6(&a, ns->remote_port, ua, al);
+        } else if (ls->domain == AF_INET6) {
+            nr = sock_name6(&ns->remote_ip6, ns->remote_port, ua, al);
+        } else {
+            sockaddr_in_t sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port   = htons(ns->remote_port);
+            sa.sin_addr   = htonl(ns->remote_ip);
+            nr = sock_name_put_u(ua, &sa, sizeof(sa), al);
+        }
+    }
+
+    int nfd = sock_to_fd(ns, fl & (SOCK_CLOEXEC | SOCK_NONBLOCK));
+    if (nfd < 0) { sock_free(ns); return nfd; }
+    if (nr) { vfs_close(nfd); return nr; }
+    return nfd;
+}
+
+static void unix_wake_reader(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    process_t *w = s->recv_waiter;
+    s->recv_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
+}
+
+/* struct mmsghdr: a msghdr and how many bytes went through it. glibc's resolver
+ * sends its A and AAAA queries with sendmmsg. */
+typedef struct { k_msghdr hdr; unsigned int len; } k_mmsghdr;
+#define MMSG_SIZE    sizeof(k_mmsghdr)
+#define MMSG_LEN_OFF __builtin_offsetof(k_mmsghdr, len)
+#define UIO_MAXIOV   1024
+
+static long sys_sendmmsg(int fd, void *uvec, uint32_t vlen, int flags)
+{
+    if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
+    for (uint32_t i = 0; i < vlen; i++) {
+        char *h = (char *)uvec + (size_t)i * MMSG_SIZE;
+        long r = sys_sendmsg(fd, h, flags);
+        if (r < 0) return i ? (long)i : r;
+        uint32_t n = (uint32_t)r;
+        if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) return i ? (long)i : -14;
+    }
+    return (long)vlen;
+}
+
+/* the timeout argument is not honoured: only the first receive may block */
+static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags)
+{
+    if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
+    for (uint32_t i = 0; i < vlen; i++) {
+        char *h = (char *)uvec + (size_t)i * MMSG_SIZE;
+        long r = sys_recvmsg(fd, h, i ? flags | MSG_DONTWAIT : flags);
+        if (r < 0) return i ? (long)i : r;
+        uint32_t n = (uint32_t)r;
+        if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) return i ? (long)i : -14;
+    }
+    return (long)vlen;
+}
+
+static long sys_shutdown(int fd, int how)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (!s) return sock_fd_err(fd);
+    if (how < 0 || how > 2) return -EINVAL;
+    /* as Linux's inet_shutdown: a socket in TCP_CLOSE (a stream not connected
+     * or done, a datagram one never connect()ed) is ENOTCONN (LTP shutdown02;
+     * REaOS said 0). Unix sockets take a shutdown connected or not, as Linux. */
+    if ((s->domain == AF_INET || s->domain == AF_INET6) &&
+        (s->type == SOCK_STREAM ? s->tcp_state == TCP_CLOSED : s->type == SOCK_DGRAM && s->remote_port == 0))
+        return -ENOTCONN;
+    if (s && s->domain == AF_UNIX) {
+        socket_t *peer = s->unix_peer;
+        if (how != 1 /* SHUT_WR */) {
+            s->unix_rd_eof = 1;
+            unix_wake_reader(s);
+        }
+        if (how != 0 /* SHUT_RD */) {
+            s->unix_wr_shut = 1;
+            if (peer) { peer->unix_rd_eof = 1; unix_wake_reader(peer); sock_notify(peer); }
+        }
+        sock_notify(s);
+    } else if (s && s->type == SOCK_STREAM) {
+        if (how != 1 /* SHUT_WR */) {   /* reads end: queued data stays, then EOF */
+            s->rd_shut = 1;
+            unix_wake_reader(s);
+            sock_notify(s);
+        }
+        if (how != 0 /* SHUT_RD */) tcp_close(s);   /* a FIN says we stopped sending */
+    }
+    return 0;
+}
+
+/* ── readlinkat via VFS ──────────────────────────────────── */
+
+/* readlinkat(fd, "", ...): the link fd names itself (opened O_PATH|O_NOFOLLOW),
+ * as Linux since 2.6.39; ENOENT when fd is not a link (LTP readlinkat01 got
+ * ENOENT for a link too). Returns 1 with *r set when the path is empty. */
+static int readlink_fd(int dirfd, const char *upath, char *ubuf, size_t bufsiz, long *r)
+{
+    char c;
+    if (copy_from_user(&c, upath, 1) != 0 || c != '\0') return 0;
+    process_t *p = task_current();
+    vfs_file_t *f = dirfd == AT_FDCWD ? NULL : fget_raw(p->fds, dirfd);
+    if (!f) { *r = dirfd == AT_FDCWD ? -ENOENT : -EBADF; return 1; }
+    vfs_inode_t *in = f->inode;
+    if (!in || !S_ISLNK(in->mode) || !in->iops || !in->iops->readlink) { fput(f); *r = -ENOENT; return 1; }
+    char *kbuf = kmalloc(PATH_MAX);
+    if (!kbuf) { fput(f); *r = -ENOMEM; return 1; }
+    int n = in->iops->readlink(in, kbuf, PATH_MAX);
+    fput(f);
+    if (n < 0) { kfree(kbuf); *r = n; return 1; }
+    size_t slen = strlen(kbuf);
+    if (slen > bufsiz) slen = bufsiz;
+    *r = copy_to_user(ubuf, kbuf, slen) ? -EFAULT : (long)slen;
+    kfree(kbuf);
+    return 1;
+}
+
+static long sys_readlinkat_vfs(int dirfd, const char *upath, char *ubuf, size_t bufsiz)
+{
+    if (!bufsiz) return -EINVAL;
+    long er;
+    if (readlink_fd(dirfd, upath, ubuf, bufsiz, &er)) return er;
+    char *kp = kmalloc(PATH_MAX);
+    if (!kp) return -ENOMEM;
+    char *parent_path = kmalloc(PATH_MAX);
+    char *kbuf = kmalloc(PATH_MAX);
+    if (!parent_path || !kbuf) { kfree(kp); kfree(parent_path); kfree(kbuf); return -ENOMEM; }
+
+    long ret = resolve_path(kp, dirfd, upath);
+    if (ret) goto out;
+
+    /* Split into parent dir and filename — look up last component without following */
+    const char *slash = kp + strlen(kp) - 1;
+    while (slash > kp && *slash != '/') slash--;
+    int plen = (int)(slash - kp);
+    if (plen == 0) { parent_path[0] = '/'; parent_path[1] = '\0'; }
+    else           { memcpy(parent_path, kp, plen); parent_path[plen] = '\0'; }
+    const char *fname = slash + 1;
+
+    vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
+    if (!parent || !parent->inode) { ret = -2; goto out; }
+    /* a file in the middle is ENOTDIR before any search permission: asking
+     * that of a file marked the walk denied, and ENOENT came out EACCES (LTP
+     * readlinkat02 "test_file/test_file") */
+    if (!S_ISDIR(parent->inode->mode)) { ret = -ENOTDIR; goto out; }
+    if (!vfs_may_search(parent->inode)) { ret = -2; goto out; }
+    /* a final component of "", ".", or ".." names a directory (the parent or an
+     * ancestor, already shown to exist) — never a symlink → EINVAL, not ENOENT. */
+    if (fname[0] == '\0' ||
+        (fname[0] == '.' && (fname[1] == '\0' ||
+                             (fname[1] == '.' && fname[2] == '\0')))) {
+        ret = -22; goto out;
+    }
+    if (!parent->inode->iops || !parent->inode->iops->lookup) { ret = -2; goto out; }
+
+    vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+    if (!in) { ret = -2; goto out; }
+    /* /dev/stdin and friends are devices that also read as links */
+    if ((!S_ISLNK(in->mode) && !S_ISCHR(in->mode)) || !in->iops || !in->iops->readlink) {
+        vfs_inode_free(in);
+        ret = -22; goto out;
+    }
+
+    int n = in->iops->readlink(in, kbuf, PATH_MAX);
+    vfs_inode_free(in);
+    if (n < 0) { ret = n; goto out; }
+    size_t slen = strlen(kbuf);
+    if (slen > bufsiz) slen = bufsiz;
+    ret = copy_to_user(ubuf, kbuf, slen) ? -14 : (long)slen;
+out:
+    kfree(kp); kfree(parent_path); kfree(kbuf);
+    return ret;
+}
+
+
+/* sendmsg(2) and recvmsg(2) as io_uring's SENDMSG and RECVMSG run them: in
+ * the submitter, so its root, credentials and fd table apply, as a worker
+ * inheriting them does on Linux (CVE-2020-29373: io_uring past a chroot) */
+long net_sendmsg_fd(int fd, const void *umsg, int flags) { return sys_sendmsg(fd, umsg, flags); }
+long net_recvmsg_fd(int fd, void *umsg, int flags)       { return sys_recvmsg(fd, umsg, flags); }
+
+/* the fd is a socket: readv/writev take the message path (kernel/sys/syscall_io.c) */
+int fd_is_socket(int fd) { return fd_to_sock(fd) != NULL; }

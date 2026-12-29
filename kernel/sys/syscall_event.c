@@ -1,0 +1,1273 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* ── eventfd ─────────────────────────────────────────────── */
+
+#define EFD_SEMAPHORE 1
+#define EFD_NONBLOCK  O_NONBLOCK
+#define EFD_CLOEXEC   O_CLOEXEC
+
+typedef struct {
+    uint64_t   count;
+    int        flags;
+    uint32_t   id;           /* stable number shown as fdinfo's eventfd-id */
+    spinlock_t lock;
+    wait_queue_t rd_wait;
+    wait_queue_t wr_wait;
+    eventfd_hook_t *hooks;   /* kernel listeners (eventfd_hook_add), under lock */
+} eventfd_t;
+
+static uint32_t eventfd_next_id;   /* last eventfd-id handed out */
+
+/* the count went up: kernel listeners first; one that takes it empties it.
+ * Caller holds efd->lock. */
+static void eventfd_run_hooks(eventfd_t *efd)
+{
+    int take = 0;
+    for (eventfd_hook_t *h = efd->hooks; h; h = h->next) take |= h->fn(h->arg);
+    if (take) efd->count = 0;
+}
+
+static ssize_t eventfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
+{
+    if (len < 8) return -EINVAL;
+    eventfd_t *efd = (eventfd_t *)file->inode->priv;
+    while (1) {
+        uint64_t f = spin_lock_irq(&efd->lock);
+        if (efd->count > 0) {
+            uint64_t val;
+            if (efd->flags & EFD_SEMAPHORE) {
+                val = 1;
+                efd->count--;
+            } else {
+                val = efd->count;
+                efd->count = 0;
+            }
+            wake_up(&efd->wr_wait);
+            spin_unlock_irq(&efd->lock, f);
+            return fop_copy_to(buf, &val, 8) ? -14 : 8;
+        }
+        if (file->flags & O_NONBLOCK) {
+            spin_unlock_irq(&efd->lock, f);
+            return -EAGAIN;
+        }
+        sleep_on_locked(&efd->rd_wait, &efd->lock, f);
+        if (task_has_actionable_signal()) return -EINTR;
+    }
+}
+
+static ssize_t eventfd_write_vfs(vfs_file_t *file, const void *buf, size_t len)
+{
+    if (len < 8) return -EINVAL;
+    eventfd_t *efd = (eventfd_t *)file->inode->priv;
+    uint64_t val = 0;
+    if (fop_copy_from(&val, buf, 8) != 0) return -EFAULT;
+    if (val == (uint64_t)-1) return -EINVAL;
+    while (1) {
+        uint64_t f = spin_lock_irq(&efd->lock);
+        if ((uint64_t)-2 - efd->count >= val) {
+            efd->count += val;
+            if (val) eventfd_run_hooks(efd);
+            wake_up(&efd->rd_wait);
+            spin_unlock_irq(&efd->lock, f);
+            poll_notify_key(efd);
+            return 8;
+        }
+        if (file->flags & O_NONBLOCK) {
+            spin_unlock_irq(&efd->lock, f);
+            return -EAGAIN;
+        }
+        sleep_on_locked(&efd->wr_wait, &efd->lock, f);
+        if (task_has_actionable_signal()) return -EINTR;
+    }
+}
+
+static int eventfd_poll_vfs(vfs_file_t *file)
+{
+    eventfd_t *efd = (eventfd_t *)file->inode->priv;
+    uint64_t f = spin_lock_irq(&efd->lock);
+    uint64_t cnt = efd->count;
+    spin_unlock_irq(&efd->lock, f);
+    int r = 0;
+    if (cnt > 0)              r |= 0x0001; /* POLLIN  */
+    if (cnt < (uint64_t)-2)   r |= 0x0004; /* POLLOUT */
+    return r;
+}
+
+static int eventfd_close_vfs(vfs_file_t *file)
+{
+    eventfd_t   *efd = (eventfd_t *)file->inode->priv;
+    kfree(efd);
+    file->inode->priv = NULL;   /* vfs_close frees the inode (avoid double free) */
+    return 0;
+}
+
+static vfs_fops_t eventfd_fops = {
+    .anon_name = "[eventfd]",
+    .poll_keyed = 1,
+    .read  = eventfd_read_vfs,
+    .write = eventfd_write_vfs,
+    .poll  = eventfd_poll_vfs,
+    .close = eventfd_close_vfs,
+};
+
+int eventfd_is(vfs_file_t *f)
+{
+    return f && f->inode && f->inode->fops == &eventfd_fops;
+}
+
+/* /proc/<pid>/fdinfo tail, as Linux's eventfd_show_fdinfo. Returns the bytes
+ * written (no NUL), 0 for a non-eventfd or when it does not fit. */
+int eventfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
+{
+    if (!eventfd_is(f)) return 0;
+    eventfd_t *efd = (eventfd_t *)f->inode->priv;
+    uint64_t fl = spin_lock_irq(&efd->lock);   /* count and flags as one snapshot */
+    uint64_t cnt = efd->count;
+    int sem = (efd->flags & EFD_SEMAPHORE) != 0;
+    spin_unlock_irq(&efd->lock, fl);
+
+    char num[24];
+    int nd = 0;
+    do { num[nd++] = "0123456789abcdef"[cnt & 15]; cnt >>= 4; } while (cnt);
+
+    char dec[12];
+    int dd = 0;
+    uint32_t id = efd->id;
+    do { dec[dd++] = (char)('0' + id % 10); id /= 10; } while (id);
+
+    static const char k1[] = "eventfd-count: ";
+    static const char k2[] = "\neventfd-id: ";
+    static const char k3[] = "\neventfd-semaphore: ";
+    size_t need = (sizeof(k1) - 1) + (nd < 16 ? 16 : (size_t)nd) + (sizeof(k2) - 1)
+                + (size_t)dd + (sizeof(k3) - 1) + 2;
+    if (need > sz) return 0;
+
+    size_t n = 0;
+    memcpy(buf + n, k1, sizeof(k1) - 1); n += sizeof(k1) - 1;
+    for (int i = nd; i < 16; i++) buf[n++] = ' ';   /* %16llx padding */
+    while (nd) buf[n++] = num[--nd];
+    memcpy(buf + n, k2, sizeof(k2) - 1); n += sizeof(k2) - 1;
+    while (dd) buf[n++] = dec[--dd];
+    memcpy(buf + n, k3, sizeof(k3) - 1); n += sizeof(k3) - 1;
+    buf[n++] = sem ? '1' : '0';
+    buf[n++] = '\n';
+    return (int)n;
+}
+
+void eventfd_signal_file(vfs_file_t *f, uint64_t n)
+{
+    eventfd_t *efd = (eventfd_t *)f->inode->priv;
+    uint64_t fl = spin_lock_irq(&efd->lock);
+    if ((uint64_t)-2 - efd->count >= n) efd->count += n;
+    if (n) eventfd_run_hooks(efd);
+    wake_up(&efd->rd_wait);
+    spin_unlock_irq(&efd->lock, fl);
+    poll_notify_key(efd);
+}
+
+int eventfd_hook_add(vfs_file_t *f, eventfd_hook_t *h)
+{
+    if (!eventfd_is(f)) return -EINVAL;
+    eventfd_t *efd = (eventfd_t *)f->inode->priv;
+    uint64_t fl = spin_lock_irq(&efd->lock);
+    h->next = efd->hooks;
+    efd->hooks = h;
+    if (efd->count && h->fn(h->arg)) efd->count = 0;
+    spin_unlock_irq(&efd->lock, fl);
+    return 0;
+}
+
+void eventfd_hook_del(vfs_file_t *f, eventfd_hook_t *h)
+{
+    eventfd_t *efd = (eventfd_t *)f->inode->priv;
+    uint64_t fl = spin_lock_irq(&efd->lock);
+    for (eventfd_hook_t **p = &efd->hooks; *p; p = &(*p)->next)
+        if (*p == h) { *p = h->next; break; }
+    spin_unlock_irq(&efd->lock, fl);
+}
+
+static long sys_eventfd2(unsigned int initval, int flags)
+{
+    if (flags & ~(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC)) return -EINVAL;
+    eventfd_t *efd = kmalloc(sizeof(*efd));
+    if (!efd) return -ENOMEM;
+    efd->count = initval;
+    efd->flags = flags;
+    efd->id    = __atomic_add_fetch(&eventfd_next_id, 1, __ATOMIC_RELAXED);
+    efd->hooks = NULL;
+    efd->lock  = (spinlock_t)SPINLOCK_INIT;
+    wait_queue_init(&efd->rd_wait);
+    wait_queue_init(&efd->wr_wait);
+
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    if (!in) { kfree(efd); return -ENOMEM; }
+    memset(in, 0, sizeof(*in));
+    in->fops     = &eventfd_fops;
+    in->priv     = efd;
+    in->refcount = 1;
+
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { kfree(in); kfree(efd); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    f->inode    = in;
+    f->flags    = anon_file_flags(flags);
+    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
+
+    process_t *p = task_current();
+    int fd = fd_alloc(p->fds, f);
+    if (fd < 0) { kfree(f); kfree(in); kfree(efd); return fd == -1 ? -12 : fd; }
+    if (flags & EFD_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    return fd;
+}
+
+/* ── timerfd ─────────────────────────────────────────────── */
+
+typedef struct {
+    int        clockid;
+    int        flags;
+    uint64_t   interval_ns;  /* 0 = one-shot */
+    uint64_t   expire_ns;    /* absolute CLOCK_MONOTONIC ns, 0 = disarmed */
+    uint64_t   expirations;  /* accumulated un-read expirations */
+    spinlock_t lock;
+    wait_queue_t rd_wait;
+} timerfd_t;
+
+
+static timerfd_t **timerfd_table;
+static int         timerfd_cap;
+static int         timerfd_cnt;
+static spinlock_t  timerfd_lock = SPINLOCK_INIT;
+
+static void timerfd_register(timerfd_t *t)
+{
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    if (timerfd_cnt >= timerfd_cap) {
+        int nc = timerfd_cap ? timerfd_cap * 2 : 16;
+        timerfd_t **nb = kmalloc((size_t)nc * sizeof(timerfd_t *));
+        if (nb) {
+            memset(nb, 0, (size_t)nc * sizeof(timerfd_t *));
+            if (timerfd_table) {
+                memcpy(nb, timerfd_table,
+                       (size_t)timerfd_cap * sizeof(timerfd_t *));
+                kfree(timerfd_table);
+            }
+            timerfd_table = nb;
+            timerfd_cap   = nc;
+        }
+    }
+    for (int i = 0; i < timerfd_cap; i++) {
+        if (!timerfd_table[i]) { timerfd_table[i] = t; timerfd_cnt++; break; }
+    }
+    spin_unlock_irq(&timerfd_lock, f);
+}
+
+static void timerfd_unregister(timerfd_t *t)
+{
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    for (int i = 0; i < timerfd_cap; i++) {
+        if (timerfd_table[i] == t) { timerfd_table[i] = NULL; timerfd_cnt--; break; }
+    }
+    spin_unlock_irq(&timerfd_lock, f);
+}
+
+/* From the timer service thread (kernel/sys/syscall_timer.c): count the due
+ * expirations, wake readers and pollers, and say when the next one is due. */
+uint64_t timerfd_run_due(uint64_t now)
+{
+    uint64_t soonest = ~0ULL;
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    for (int i = 0; i < timerfd_cap; i++) {
+        timerfd_t *t = timerfd_table[i];
+        if (!t || !t->expire_ns) continue;
+        uint64_t tf2 = spin_lock_irq(&t->lock);
+        if (t->expire_ns <= now) {
+            if (t->interval_ns) {   /* every period gone by counts, as Linux */
+                uint64_t late = (now - t->expire_ns) / t->interval_ns;
+                t->expirations += late + 1;
+                t->expire_ns += (late + 1) * t->interval_ns;
+            } else {
+                t->expirations++;
+                t->expire_ns = 0;
+            }
+            wake_up(&t->rd_wait);
+            poll_notify();   /* a poll or epoll on it, not only a read */
+        }
+        if (t->expire_ns && t->expire_ns < soonest) soonest = t->expire_ns;
+        spin_unlock_irq(&t->lock, tf2);
+    }
+    spin_unlock_irq(&timerfd_lock, f);
+    return soonest;
+}
+
+static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
+{
+    if (len < 8) return -EINVAL;
+    timerfd_t *t = (timerfd_t *)file->inode->priv;
+    while (1) {
+        uint64_t f = spin_lock_irq(&t->lock);
+        if (t->expirations > 0) {
+            uint64_t val = t->expirations;
+            t->expirations = 0;
+            spin_unlock_irq(&t->lock, f);
+            return fop_copy_to(buf, &val, 8) ? -14 : 8;
+        }
+        if (file->flags & O_NONBLOCK) {
+            spin_unlock_irq(&t->lock, f);
+            return -EAGAIN;
+        }
+        sleep_on_locked(&t->rd_wait, &t->lock, f);
+        if (task_has_actionable_signal()) return -EINTR;
+    }
+}
+
+static int timerfd_poll_vfs(vfs_file_t *file)
+{
+    timerfd_t *t = (timerfd_t *)file->inode->priv;
+    uint64_t f = spin_lock_irq(&t->lock);
+    uint64_t exp = t->expirations;
+    spin_unlock_irq(&t->lock, f);
+    return exp ? 0x0001 : 0;
+}
+
+static int timerfd_close_vfs(vfs_file_t *file)
+{
+    timerfd_t   *t  = (timerfd_t *)file->inode->priv;
+    timerfd_unregister(t);
+    kfree(t);
+    file->inode->priv = NULL;   /* vfs_close frees the inode (avoid double free) */
+    return 0;
+}
+
+static vfs_fops_t timerfd_fops = {
+    .anon_name = "[timerfd]",
+    .read  = timerfd_read_vfs,
+    .poll  = timerfd_poll_vfs,
+    .close = timerfd_close_vfs,
+};
+
+typedef struct { int32_t tv_sec; int32_t tv_nsec; } linux_itimerspec_old_t;
+typedef struct { linux_timespec_t it_interval; linux_timespec_t it_value; } linux_itimerspec_t;
+
+static long sys_timerfd_create(int clockid, int flags)
+{
+    if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC && clockid != CLOCK_BOOTTIME)
+        return -EINVAL;
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    timerfd_t *t = kmalloc(sizeof(*t));
+    if (!t) return -ENOMEM;
+    memset(t, 0, sizeof(*t));
+    t->clockid = clockid;
+    t->flags   = flags;
+    t->lock    = (spinlock_t)SPINLOCK_INIT;
+    wait_queue_init(&t->rd_wait);
+
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    if (!in) { kfree(t); return -ENOMEM; }
+    memset(in, 0, sizeof(*in));
+    in->fops     = &timerfd_fops;
+    in->priv     = t;
+    in->refcount = 1;
+
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { kfree(in); kfree(t); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    f->inode    = in;
+    f->flags    = anon_file_flags(flags);
+    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
+
+    /* Before the fd exists: a sibling closing it first would free t, and the
+     * registration would leave the tick walking a dangling pointer. */
+    timerfd_register(t);
+
+    process_t *p = task_current();
+    int fd = fd_alloc(p->fds, f);
+    if (fd < 0) {
+        timerfd_unregister(t);
+        kfree(f); kfree(in); kfree(t);
+        return fd == -1 ? -12 : fd;
+    }
+    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    return fd;
+}
+
+/* fd's timerfd, as Linux timerfd_fget: *err is EBADF when fd is not open and
+ * EINVAL when it is open on something else (LTP timerfd_settime01/gettime01).
+ * The file comes back held in *held (fput it): the callers copy to user memory,
+ * which may sleep while a sibling thread closes the fd. */
+static timerfd_t *fd_to_timerfd(int fd, vfs_file_t **held, long *err)
+{
+    process_t  *p = task_current();
+    vfs_file_t *f = fget(p->fds, fd);
+    *held = NULL;
+    *err = f ? -EINVAL : -EBADF;
+    if (!f) return NULL;
+    if (!f->inode || f->inode->fops != &timerfd_fops) { fput(f); return NULL; }
+    *held = f;
+    return (timerfd_t *)f->inode->priv;
+}
+
+static long sys_timerfd_settime(int fd, int flags,
+                                const linux_itimerspec_t *unew,
+                                linux_itimerspec_t *uold)
+{
+    /* as Linux: the value and the flags are checked before the fd */
+    linux_itimerspec_t kn;
+    if (copy_from_user(&kn, unew, sizeof(kn)) != 0) return -EFAULT;
+    if (flags & ~3) return -EINVAL;
+    if (kn.it_value.tv_sec < 0 || kn.it_interval.tv_sec < 0 ||
+        (uint64_t)kn.it_value.tv_nsec >= 1000000000UL ||
+        (uint64_t)kn.it_interval.tv_nsec >= 1000000000UL) return -EINVAL;
+    long terr;
+    vfs_file_t *tf;
+    timerfd_t *t = fd_to_timerfd(fd, &tf, &terr);
+    if (!t) return terr;
+
+
+    uint64_t new_interval_ns = (uint64_t)kn.it_interval.tv_sec * 1000000000UL
+                               + (uint64_t)kn.it_interval.tv_nsec;
+    uint64_t new_value_ns    = (uint64_t)kn.it_value.tv_sec    * 1000000000UL
+                               + (uint64_t)kn.it_value.tv_nsec;
+
+    uint64_t now = mono_ns();
+    if (uold) {
+        linux_itimerspec_t ko = {{0,0},{0,0}};
+        if (t->expire_ns > now) {
+            uint64_t rem_ns = t->expire_ns - now;
+            ko.it_value.tv_sec  = (int64_t)(rem_ns / 1000000000UL);
+            ko.it_value.tv_nsec = (int64_t)(rem_ns % 1000000000UL);
+        }
+        ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
+        ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
+        if (copy_to_user(uold, &ko, sizeof(ko)) != 0) { fput(tf); return -EFAULT; }
+    }
+
+    uint64_t lf = spin_lock_irq(&t->lock);
+    t->interval_ns = new_interval_ns;
+    t->expirations = 0;
+    if (new_value_ns == 0) {
+        t->expire_ns = 0;  /* disarm */
+    } else if (flags & 1 /* TFD_TIMER_ABSTIME */) {
+        /* an instant on the timer's own clock; CLOCK_REALTIME moves onto the
+         * monotonic one (a later settimeofday does not move it) */
+        uint64_t at = new_value_ns;
+        int64_t tno = timens_offset_ns(t->clockid);   /* the namespace's clock to the host's */
+        if (tno) at = (int64_t)at > tno ? (uint64_t)((int64_t)at - tno) : now;
+        if (t->clockid == CLOCK_REALTIME) {
+            int64_t rs, rn; real_time(&rs, &rn);
+            uint64_t real_now = (uint64_t)rs * 1000000000UL + (uint64_t)rn;
+            at = at > real_now ? now + (at - real_now) : now;
+        } else if (t->clockid == CLOCK_BOOTTIME) {   /* BOOTTIME = MONOTONIC + time in suspend */
+            int64_t bs, bn; clock_boot_offset(&bs, &bn);
+            uint64_t off = (uint64_t)bs * 1000000000UL + (uint64_t)bn;
+            at = at > off ? at - off : now;
+        }
+        t->expire_ns = at ? at : 1;
+    } else {
+        t->expire_ns = now + new_value_ns;
+    }
+    int armed = t->expire_ns != 0;
+    spin_unlock_irq(&t->lock, lf);
+    fput(tf);
+    if (armed) ptimer_service_kick();
+    return 0;
+}
+
+static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
+{
+    long terr;
+    vfs_file_t *tf;
+    timerfd_t *t = fd_to_timerfd(fd, &tf, &terr);
+    if (!t) return terr;
+
+    linux_itimerspec_t ko = {{0,0},{0,0}};
+    uint64_t now = mono_ns();
+    uint64_t lf = spin_lock_irq(&t->lock);
+    if (t->expire_ns > now) {
+        uint64_t rem_ns = t->expire_ns - now;
+        ko.it_value.tv_sec  = (int64_t)(rem_ns / 1000000000UL);
+        ko.it_value.tv_nsec = (int64_t)(rem_ns % 1000000000UL);
+    }
+    ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
+    ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
+    spin_unlock_irq(&t->lock, lf);
+    fput(tf);   /* ko is a copy: the file may go now */
+    return copy_to_user(ucur, &ko, sizeof(ko)) ? -14 : 0;
+}
+
+/* ── memfd_create ────────────────────────────────────────── */
+
+static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec);
+
+static long sys_memfd_create(const char *uname, unsigned int flags)
+{
+    /* As Linux: CLOEXEC, ALLOW_SEALING, HUGETLB (with a page size in bits 26-31
+     * only then), NOEXEC_SEAL and EXEC (not both); a name of at most 249 bytes
+     * (MFD_NAME_MAX_LEN): longer is EINVAL, not cut (LTP memfd_create02). */
+    unsigned huge = (flags >> 26) & 0x3f;
+    if (flags & ~(0x1fu | (0x3fu << 26))) return -EINVAL;
+    if (huge && !(flags & 4)) return -EINVAL;
+    if ((flags & 0x18) == 0x18) return -EINVAL;
+    /* MFD_HUGETLB: a hugetlbfs file of 2 MB pages, the one size there is
+     * (the default, or MFD_HUGE_2MB); another is ENODEV, as Linux with no such
+     * hstate (LTP memfd_create03/04 were EINVAL for every size) */
+    if ((flags & 4) && huge && huge != 21) return -ENODEV;
+    char kname[251];
+    long nl = strncpy_from_user(kname, uname, sizeof(kname));
+    if (nl < 0) return -EFAULT;
+    if (nl > 249) return -EINVAL;
+    /* Create an anonymous tmpfs file backed by ramfs */
+    /* Use ramfs to allocate an inode; return an fd */
+    vfs_inode_t *in = (flags & 4) ? hugetlbfs_create_anon() : ramfs_create_anon();
+    if (!in) return -ENOMEM;
+
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { in->iops->evict(in); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    in->memfd   = 1;
+    /* Linux's memfd is 0777 (0666 with MFD_NOEXEC_SEAL): fexecve of one runs
+     * (runc copies itself into a memfd); 0600 failed exec for want of an x bit */
+    in->mode    = S_IFREG | ((flags & 8) ? 0666 : 0777);
+    /* without MFD_ALLOW_SEALING the memfd is sealed against seals (Linux) */
+    in->seals   = (flags & 2) ? ((flags & 8) ? 0x20 /* F_SEAL_EXEC */ : 0) : 0x0001 /* F_SEAL_SEAL */;
+    return anon_file_install(in, f, flags & 1 /* MFD_CLOEXEC */);
+}
+
+/* A new nameless file's fd, read-write: f (zeroed, from the heap) on in. */
+static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec)
+{
+    f->inode    = in;
+    f->flags    = O_RDWR;
+    f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
+
+    process_t *p = task_current();
+    /* before the fd is visible: a sibling's close drops this count */
+    atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
+    int fd = fd_alloc(p->fds, f);
+    if (fd < 0) {
+        atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1);
+        in->iops->evict(in);
+        kfree(f);
+        return fd == -1 ? -12 : fd;
+    }
+    if (cloexec) fd_set_cloexec(p->fds, fd, 1);
+    return fd;
+}
+
+/* ── memfd_secret ──────────────────────────────────────────
+ * Linux's secret memory: an fd whose pages only its mappings reach. Only
+ * O_CLOEXEC is a flag (EINVAL else). The file cannot be read or written, only
+ * sized with ftruncate and mapped MAP_SHARED (EINVAL for a private mapping);
+ * a mapping is locked (RLIMIT_MEMLOCK, EAGAIN past it), never swapped and
+ * left out of core dumps; no other process reads it, through ptrace,
+ * /proc/<pid>/mem or process_vm_readv (VMA_SECRET). Linux also takes the pages
+ * out of the kernel's direct map; REaOS maps all RAM there in large pages, so
+ * they stay in it, reached only by the kernel's own code. A forked child shares
+ * the mapping, as on Linux. */
+static long sys_memfd_secret(unsigned int flags)
+{
+    if (flags & ~(unsigned)O_CLOEXEC) return -EINVAL;
+    vfs_inode_t *in = ramfs_create_secret();
+    if (!in) return -ENOMEM;
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { in->iops->evict(in); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    in->mode = S_IFREG | 0600;   /* Linux: an anonymous inode, 0600 */
+    return anon_file_install(in, f, (flags & O_CLOEXEC) != 0);
+}
+
+/* ── inotify ─────────────────────────────────────────────── */
+
+#define IN_ACCESS        0x00000001u
+#define IN_MODIFY        0x00000002u
+#define IN_ATTRIB        0x00000004u
+#define IN_CREATE        0x00000100u
+#define IN_DELETE        0x00000200u
+#define IN_MOVED_FROM    0x00000040u
+#define IN_MOVED_TO      0x00000080u
+#define IN_DELETE_SELF   0x00000400u
+#define IN_MOVE_SELF     0x00000800u
+#define IN_UNMOUNT       0x00002000u
+#define IN_IGNORED       0x00008000u
+#define IN_ALL_EVENTS    0x00000ffffu
+
+#define IN_Q_OVERFLOW    0x00004000u
+#define IN_MASK_CREATE   0x10000000u
+#define IN_MASK_ADD      0x20000000u
+
+/* Limits, per real uid as on Linux; /proc/sys/fs/inotify sets them (root). */
+unsigned long inotify_max_user_instances = 128;
+unsigned long inotify_max_user_watches   = 65536;
+unsigned long inotify_max_queued_events  = 16384;
+
+typedef struct inot_watch {
+    struct inot_watch *next;
+    int      wd;
+    uint32_t mask;
+    char    *path;      /* canonical; a PATH_MAX buffer, a move rewrites it */
+} inot_watch_t;
+
+typedef struct inot_evt {
+    struct inot_evt *next;
+    int      wd;
+    uint32_t mask;
+    uint32_t cookie;     /* the rename a MOVED_FROM/MOVED_TO belongs to */
+    uint32_t namelen;    /* with its NUL; 0: no name */
+    char     name[];
+} inot_evt_t;
+
+typedef struct inotify {
+    struct inotify *next;
+    uid_t         uid;          /* whose limits it counts against */
+    int           wd_next;
+    int           nwatches;
+    inot_watch_t *watches;
+    spinlock_t    lock;
+    wait_queue_t  rd_wait;
+    inot_evt_t   *head, *tail;
+    unsigned long nevts;
+    int           overflowed;   /* an IN_Q_OVERFLOW waits in the queue */
+} inotify_t;
+
+/* every live instance; event delivery walks it under inot_pool_lock, then
+ * each instance's lock */
+static inotify_t *inot_list;
+static spinlock_t inot_pool_lock = SPINLOCK_INIT;
+
+/* caller holds inst->lock. A full queue takes one IN_Q_OVERFLOW (wd -1) and
+ * drops what follows until that is read, as Linux. */
+static void inot_queue(inotify_t *inst, int wd, uint32_t mask, uint32_t cookie, const char *name)
+{
+    /* the same event as the last one still unread is not queued again, as
+     * Linux's inotify_merge (LTP inotify02: a directory moved twice, one
+     * IN_MOVE_SELF) */
+    inot_evt_t *l = inst->tail;
+    if (l && l->wd == wd && l->mask == mask && l->cookie == cookie &&
+        strcmp(l->namelen ? l->name : "", name ? name : "") == 0)
+        return;
+    if (inst->nevts >= inotify_max_queued_events) {
+        if (inst->overflowed) return;
+        inst->overflowed = 1;
+        wd = -1; mask = IN_Q_OVERFLOW; cookie = 0; name = NULL;
+    }
+    size_t nl = (name && name[0]) ? strlen(name) + 1 : 0;
+    inot_evt_t *e = kmalloc(sizeof(*e) + nl);
+    if (!e) return;
+    e->wd = wd; e->mask = mask; e->cookie = cookie; e->namelen = (uint32_t)nl;
+    if (nl) memcpy(e->name, name, nl);
+    if (inst->tail) inst->tail->next = e; else inst->head = e;
+    inst->tail = e;
+    inst->nevts++;
+    wake_up(&inst->rd_wait);
+}
+
+/* An event on path, for watches on path itself (name NULL) or on the directory
+ * it is in (name set). Two are about the watch: DELETE_SELF ends it (IN_IGNORED
+ * follows), and MOVE_SELF, whose name is the new path, moves it and every
+ * watch below it there. */
+static void inotify_deliver_canon(const char *path, uint32_t mask, const char *name);
+static void dnotify_deliver(const char *dir, uint32_t mask);
+
+/* watches hold canonical paths ("dir/./x" is "dir/x"), so events are made so too */
+static void inotify_deliver_event(const char *path, uint32_t mask, const char *name)
+{
+    size_t n = strlen(path);
+    char *p = n < PATH_MAX ? kmalloc(PATH_MAX) : NULL;
+    if (!p) return;
+    memcpy(p, path, n + 1);
+    path_normalize(p);
+    char *np = NULL;
+    if ((mask & IN_ALL_EVENTS) == IN_MOVE_SELF && name && (np = kmalloc(PATH_MAX))) {
+        strncpy(np, name, PATH_MAX - 1); np[PATH_MAX - 1] = '\0';
+        path_normalize(np);
+        name = np;
+    }
+    inotify_deliver_canon(p, mask, name);
+    if (name) dnotify_deliver(p, mask);   /* an entry of directory p */
+    kfree(np);
+    kfree(p);
+}
+
+/* ── dnotify (fcntl F_NOTIFY) ────────────────────────────────
+ * The old directory watch, on the inotify hook: an open directory asks for a
+ * signal (SIGIO, or F_SETSIG's) to its process when an entry in it is read,
+ * written, made, removed, renamed or changes attributes. Without DN_MULTISHOT
+ * one signal ends it; closing the fd ends it (Linux dnotify_flush). */
+#define DN_ACCESS     0x00000001u
+#define DN_MODIFY     0x00000002u
+#define DN_CREATE     0x00000004u
+#define DN_DELETE     0x00000008u
+#define DN_RENAME     0x00000010u
+#define DN_ATTRIB     0x00000020u
+#define DN_MULTISHOT  0x80000000u
+#define DN_MAX        64
+
+typedef struct {
+    vfs_file_t *file;      /* the directory's open file; NULL: a free slot */
+    void       *owner_fds; /* the fd table that registered it, for close */
+    pid_t       tgid;      /* who hears it */
+    uint32_t    mask;
+    char       *path;      /* canonical, kmalloc'd */
+} dnotify_t;
+
+static dnotify_t dn_pool[DN_MAX];
+static spinlock_t dn_lock = SPINLOCK_INIT;
+static volatile int dn_used;
+
+/* the inotify event an entry change is, as DN_* (Linux convert_arg, inverted) */
+static uint32_t dn_bits_of(uint32_t ev)
+{
+    uint32_t d = 0;
+    if (ev & IN_ACCESS)                     d |= DN_ACCESS;
+    if (ev & IN_MODIFY)                     d |= DN_MODIFY;
+    if (ev & (IN_CREATE | IN_MOVED_TO))     d |= DN_CREATE;
+    if (ev & (IN_DELETE | IN_MOVED_FROM))   d |= DN_DELETE;
+    if (ev & (IN_MOVED_FROM | IN_MOVED_TO)) d |= DN_RENAME;
+    if (ev & IN_ATTRIB)                     d |= DN_ATTRIB;
+    return d;
+}
+
+static void dn_free_slot(dnotify_t *d, char **path_out)
+{
+    *path_out = d->path;
+    d->file = NULL;
+    d->path = NULL;
+    __atomic_sub_fetch(&dn_used, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+}
+
+/* an entry of the canonical directory dir changed: signal who asked */
+static void dnotify_deliver(const char *dir, uint32_t mask)
+{
+    if (!dn_used) return;
+    uint32_t bits = dn_bits_of(mask);
+    if (!bits) return;
+    pid_t who[DN_MAX];
+    int sig[DN_MAX], n = 0;
+    char *drop[DN_MAX];
+    int nd = 0;
+    uint64_t f = spin_lock_irq(&dn_lock);
+    for (int i = 0; i < DN_MAX; i++) {
+        dnotify_t *d = &dn_pool[i];
+        if (!d->file || !(d->mask & bits) || strcmp(d->path, dir) != 0) continue;
+        who[n] = d->tgid;
+        sig[n++] = d->file->owner_sig ? d->file->owner_sig : SIGIO;
+        if (!(d->mask & DN_MULTISHOT)) dn_free_slot(d, &drop[nd++]);
+    }
+    spin_unlock_irq(&dn_lock, f);
+    for (int i = 0; i < nd; i++) kfree(drop[i]);
+    for (int i = 0; i < n; i++) {
+        process_t *p = proc_get(who[i]);
+        if (p) { task_signal(p, sig[i]); proc_put(p); }
+    }
+}
+
+/* f is closed by owner_fds (NULL: its last reference went): its watches end */
+void vfs_dnotify_flush(vfs_file_t *f, void *owner_fds)
+{
+    if (!dn_used) return;
+    char *drop[DN_MAX];
+    int nd = 0;
+    uint64_t fl = spin_lock_irq(&dn_lock);
+    for (int i = 0; i < DN_MAX; i++)
+        if (dn_pool[i].file == f && (!owner_fds || dn_pool[i].owner_fds == owner_fds))
+            dn_free_slot(&dn_pool[i], &drop[nd++]);
+    spin_unlock_irq(&dn_lock, fl);
+    for (int i = 0; i < nd; i++) kfree(drop[i]);
+}
+
+/* fcntl(fd, F_NOTIFY, arg) */
+static long dnotify_fcntl(vfs_file_t *f, unsigned long arg)
+{
+    process_t *cur = task_current();
+    uint32_t mask = (uint32_t)arg & (DN_ACCESS | DN_MODIFY | DN_CREATE | DN_DELETE |
+                                     DN_RENAME | DN_ATTRIB | DN_MULTISHOT);
+    if (!(mask & ~DN_MULTISHOT)) {          /* nothing asked: stop watching */
+        vfs_dnotify_flush(f, cur->fds);
+        return 0;
+    }
+    if (!f->inode || !S_ISDIR(f->inode->mode)) return -ENOTDIR;
+    char *path = kmalloc(PATH_MAX);
+    if (!path) return -ENOMEM;
+    const char *src = f->lpath ? f->lpath : f->path;
+    if (src[0] != '/') { kfree(path); return -EINVAL; }
+    strncpy(path, src, PATH_MAX - 1);
+    path[PATH_MAX - 1] = '\0';
+    path_normalize(path);
+    /* the caller's process hears it, as Linux's __f_setown in fcntl_dirnotify */
+    vfs_file_set_owner(f, (int)cur->tgid, F_OWNER_PID);
+    if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
+    uint64_t fl = spin_lock_irq(&dn_lock);
+    dnotify_t *slot = NULL;
+    for (int i = 0; i < DN_MAX; i++) {
+        dnotify_t *d = &dn_pool[i];
+        if (d->file == f && d->owner_fds == cur->fds) {   /* again: the masks add up */
+            d->mask |= mask;
+            spin_unlock_irq(&dn_lock, fl);
+            kfree(path);
+            return 0;
+        }
+        if (!d->file && !slot) slot = d;
+    }
+    if (!slot) { spin_unlock_irq(&dn_lock, fl); kfree(path); return -ENOSPC; }
+    slot->file = f;
+    slot->owner_fds = cur->fds;
+    slot->tgid = cur->tgid;
+    slot->mask = mask;
+    slot->path = path;
+    __atomic_add_fetch(&dn_used, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&dn_lock, fl);
+    return 0;
+}
+
+static void inotify_deliver_canon(const char *path, uint32_t mask, const char *name)
+{
+    uint32_t ev = mask & IN_ALL_EVENTS;
+    uint32_t cookie = (ev & (IN_MOVED_FROM | IN_MOVED_TO)) ? vfs_inotify_cookie : 0;
+    size_t pl_len = strlen(path);
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
+    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
+        uint64_t f = spin_lock_irq(&inst->lock);
+        for (inot_watch_t **pp = &inst->watches; *pp; ) {
+            inot_watch_t *wt = *pp;
+            if (ev == IN_MOVE_SELF) {
+                int self = strcmp(wt->path, path) == 0;
+                int below = !self && strncmp(wt->path, path, pl_len) == 0 && wt->path[pl_len] == '/';
+                if (self && (wt->mask & IN_MOVE_SELF)) inot_queue(inst, wt->wd, IN_MOVE_SELF, 0, NULL);
+                if ((self || below) && name) {
+                    size_t nl = strlen(name), rest = strlen(wt->path + pl_len);
+                    if (nl + rest < PATH_MAX) {
+                        memmove(wt->path + nl, wt->path + pl_len, rest + 1);
+                        memcpy(wt->path, name, nl);
+                    }
+                }
+                pp = &wt->next;
+                continue;
+            }
+            if (strcmp(wt->path, path) != 0) { pp = &wt->next; continue; }
+            if (ev == IN_DELETE_SELF) {
+                if (wt->mask & IN_DELETE_SELF) inot_queue(inst, wt->wd, IN_DELETE_SELF, 0, NULL);
+                inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
+                *pp = wt->next;
+                inst->nwatches--;
+                kfree(wt->path);
+                kfree(wt);
+                continue;
+            }
+            if (wt->mask & ev) inot_queue(inst, wt->wd, mask, cookie, name);
+            pp = &wt->next;
+        }
+        spin_unlock_irq(&inst->lock, f);
+    }
+    spin_unlock_irq(&inot_pool_lock, pl);
+}
+
+/* As many whole events as fit in len, as Linux returns them; EINVAL if not
+ * even the first does. */
+static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
+{
+    inotify_t *inst = (inotify_t *)file->inode->priv;
+    if (!inst) return -EBADF;
+    size_t cap = len < 65536 ? len : 65536;
+    uint8_t *kb = kmalloc(cap ? cap : 1);
+    if (!kb) return -ENOMEM;
+    while (1) {
+        uint64_t f = spin_lock_irq(&inst->lock);
+        size_t out = 0;
+        while (inst->head) {
+            inot_evt_t *e = inst->head;
+            /* struct inotify_event { int wd; u32 mask; u32 cookie; u32 len; char name[]; },
+             * the name NUL-padded to a multiple of 4 */
+            uint32_t padded = (e->namelen + 3) & ~3u;
+            size_t evsize = 16 + padded;
+            if (out + evsize > cap) break;   /* staged: the copy out can fault, this lock is IRQ-off */
+            uint8_t *ev = kb + out;
+            memset(ev, 0, evsize);
+            memcpy(ev,      &e->wd,     4);
+            memcpy(ev +  4, &e->mask,   4);
+            memcpy(ev +  8, &e->cookie, 4);
+            memcpy(ev + 12, &padded,    4);
+            if (e->namelen) memcpy(ev + 16, e->name, e->namelen);
+            if (e->mask == IN_Q_OVERFLOW) inst->overflowed = 0;
+            inst->head = e->next;
+            if (!inst->head) inst->tail = NULL;
+            inst->nevts--;
+            kfree(e);
+            out += evsize;
+        }
+        int pending = inst->head != NULL;
+        if (out) {
+            spin_unlock_irq(&inst->lock, f);
+            ssize_t r = fop_copy_to(buf, kb, out) ? -14 : (ssize_t)out;
+            kfree(kb);
+            return r;
+        }
+        if (pending) { spin_unlock_irq(&inst->lock, f); kfree(kb); return -EINVAL; }   /* first one too big */
+        if (file->flags & O_NONBLOCK) { spin_unlock_irq(&inst->lock, f); kfree(kb); return -EAGAIN; }
+        sleep_on_locked(&inst->rd_wait, &inst->lock, f);
+        if (task_has_actionable_signal()) { kfree(kb); return -EINTR; }
+    }
+}
+
+static int inotify_poll_vfs(vfs_file_t *file)
+{
+    inotify_t *inst = (inotify_t *)file->inode->priv;
+    if (!inst) return 0;
+    uint64_t f = spin_lock_irq(&inst->lock);
+    int r = inst->head != NULL;
+    spin_unlock_irq(&inst->lock, f);
+    return r;
+}
+
+/* the last reference: out of the list (no event reaches it after), then freed */
+static int inotify_close_vfs(vfs_file_t *file)
+{
+    inotify_t *inst = (inotify_t *)file->inode->priv;
+    file->inode->priv = NULL;   /* vfs_close frees the inode */
+    if (!inst) return 0;
+    uint64_t f = spin_lock_irq(&inot_pool_lock);
+    for (inotify_t **pp = &inot_list; *pp; pp = &(*pp)->next)
+        if (*pp == inst) { *pp = inst->next; break; }
+    __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&inot_pool_lock, f);
+    for (inot_watch_t *w = inst->watches, *nw; w; w = nw) { nw = w->next; kfree(w->path); kfree(w); }
+    for (inot_evt_t *e = inst->head, *ne; e; e = ne) { ne = e->next; kfree(e); }
+    kfree(inst);
+    return 0;
+}
+
+/* FIONREAD: the bytes a read would take now, every queued event with its
+ * padded name, as Linux's inotify_ioctl. Qt's file watcher (every KDE daemon)
+ * asks it each time poll says readable; ENOTTY sent it round again at once,
+ * and kactivitymanagerd, plasmashell and kwin spun a CPU each while idle
+ * (Casper, 12-15: 183,000 calls in 12 s). */
+static int inotify_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
+{
+    if (cmd != 0x541B /* FIONREAD */) return -ENOTTY;
+    inotify_t *inst = (inotify_t *)file->inode->priv;
+    if (!inst) return -EBADF;
+    uint32_t n = 0;
+    uint64_t f = spin_lock_irq(&inst->lock);
+    for (inot_evt_t *e = inst->head; e; e = e->next) n += 16 + ((e->namelen + 3) & ~3u);
+    spin_unlock_irq(&inst->lock, f);
+    int v = (int)n;
+    return copy_to_user((void *)arg, &v, sizeof v) ? -EFAULT : 0;
+}
+
+static vfs_fops_t inotify_fops = {
+    .anon_name = "inotify",
+    .read  = inotify_read_vfs,
+    .poll  = inotify_poll_vfs,
+    .ioctl = inotify_ioctl_vfs,
+    .close = inotify_close_vfs,
+};
+
+static long sys_inotify_init1(int flags)
+{
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    /* register the VFS hook on first call */
+    if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
+    process_t *p = task_current();
+
+    inotify_t *inst = kmalloc(sizeof(*inst));
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!inst || !in || !f) { kfree(inst); kfree(in); kfree(f); return -ENOMEM; }
+    inst->uid     = p->uid;
+    inst->wd_next = 1;
+    inst->lock    = (spinlock_t)SPINLOCK_INIT;
+
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
+    unsigned long mine = 0;
+    for (inotify_t *i = inot_list; i; i = i->next) if (i->uid == inst->uid) mine++;
+    if (mine >= inotify_max_user_instances) {
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(inst); kfree(in); kfree(f);
+        return -EMFILE;
+    }
+    inst->next = inot_list;
+    inot_list  = inst;
+    __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&inot_pool_lock, pl);
+
+    in->fops     = &inotify_fops;
+    in->priv     = inst;
+    in->refcount = 1;
+    f->inode    = in;
+    f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
+    f->flags    = O_RDONLY | (flags & O_NONBLOCK);   /* Linux opens inotify read-only */
+
+    int fd = fd_alloc(p->fds, f);
+    if (fd < 0) {
+        f->refcount = 1;
+        inotify_close_vfs(f);
+        kfree(f); kfree(in);
+        return fd == -1 ? -12 : fd;
+    }
+    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    return fd;
+}
+
+static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t mask);
+
+static long sys_inotify_add_watch(int ifd, const char *upath, uint32_t mask)
+{
+    process_t  *p = task_current();
+    vfs_file_t *ff = fget(p->fds, ifd);   /* held: the path is copied in from user memory */
+    long r = -EBADF;
+    if (ff && ff->inode && ff->inode->fops == &inotify_fops && ff->inode->priv)
+        r = inotify_add_watch_inst((inotify_t *)ff->inode->priv, upath, mask);
+    if (ff) fput(ff);
+    return r;
+}
+
+static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t mask)
+{
+
+    if (!(mask & 0x00000fffu)) return -EINVAL;   /* no event requested */
+    if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -EINVAL;
+    /* events carry the absolute path, so a relative one would never match */
+    char *kpath = kmalloc(PATH_MAX);
+    if (!kpath) return -ENOMEM;
+    int rp = resolve_path(kpath, AT_FDCWD, upath);
+    if (rp) { kfree(kpath); return rp; }
+    path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
+    long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
+    if (ar) { kfree(kpath); return ar; }
+    inot_watch_t *nw = kmalloc(sizeof(*nw));
+    if (!nw) { kfree(kpath); return -ENOMEM; }
+
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
+    uint64_t f = spin_lock_irq(&inst->lock);
+    for (inot_watch_t *w = inst->watches; w; w = w->next) {
+        if (strcmp(w->path, kpath) != 0) continue;
+        int wd = w->wd;
+        if (mask & IN_MASK_CREATE) wd = -EEXIST;
+        else w->mask = (mask & IN_MASK_ADD) ? (w->mask | mask) : mask;
+        spin_unlock_irq(&inst->lock, f);
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(nw); kfree(kpath);
+        return wd;
+    }
+    unsigned long mine = 0;
+    for (inotify_t *i = inot_list; i; i = i->next) if (i->uid == inst->uid) mine += (unsigned long)i->nwatches;
+    if (mine >= inotify_max_user_watches) {
+        spin_unlock_irq(&inst->lock, f);
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(nw); kfree(kpath);
+        return -ENOSPC;
+    }
+    nw->wd   = inst->wd_next++;
+    nw->mask = mask;
+    nw->path = kpath;
+    nw->next = inst->watches;
+    inst->watches = nw;
+    inst->nwatches++;
+    int wd = nw->wd;
+    spin_unlock_irq(&inst->lock, f);
+    spin_unlock_irq(&inot_pool_lock, pl);
+    return wd;
+}
+
+/* A filesystem went away from mp (canonical): every watch on it or below it
+ * ends with IN_UNMOUNT then IN_IGNORED, as Linux's fsnotify_unmount_inodes. A
+ * reader of such a watch waited for ever (LTP inotify03). */
+static void inotify_unmount(const char *mp)
+{
+    size_t ml = strlen(mp);
+    if (ml == 1) ml = 0;   /* "/": everything is below it */
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
+    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
+        uint64_t f = spin_lock_irq(&inst->lock);
+        for (inot_watch_t **pp = &inst->watches; *pp; ) {
+            inot_watch_t *wt = *pp;
+            int on = strncmp(wt->path, mp, ml) == 0 && (wt->path[ml] == '\0' || wt->path[ml] == '/');
+            if (!on) { pp = &wt->next; continue; }
+            inot_queue(inst, wt->wd, IN_UNMOUNT, 0, NULL);
+            inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
+            *pp = wt->next;
+            inst->nwatches--;
+            kfree(wt->path);
+            kfree(wt);
+        }
+        spin_unlock_irq(&inst->lock, f);
+    }
+    spin_unlock_irq(&inot_pool_lock, pl);
+}
+
+/* the watch ends with an IN_IGNORED, as on Linux */
+static long sys_inotify_rm_watch(int ifd, int wd)
+{
+    process_t  *p = task_current();
+    vfs_file_t *ff = fd_get(p->fds, ifd);
+    if (!ff || !ff->inode || ff->inode->fops != &inotify_fops) return -EBADF;
+    inotify_t *inst = (inotify_t *)ff->inode->priv;
+    if (!inst) return -EBADF;
+
+    uint64_t f = spin_lock_irq(&inst->lock);
+    for (inot_watch_t **pp = &inst->watches; *pp; pp = &(*pp)->next) {
+        inot_watch_t *w = *pp;
+        if (w->wd != wd) continue;
+        *pp = w->next;
+        inst->nwatches--;
+        inot_queue(inst, wd, IN_IGNORED, 0, NULL);
+        spin_unlock_irq(&inst->lock, f);
+        kfree(w->path);
+        kfree(w);
+        return 0;
+    }
+    spin_unlock_irq(&inst->lock, f);
+    return -EINVAL;
+}
+
+/* ── signalfd ─────────────────────────────────────────────── */
+
+typedef struct {
+    uint64_t   mask;    /* signals monitored */
+    int        flags;
+} signalfd_t;
+
+/* signalfd_siginfo: 128-byte struct passed to read() */
+typedef struct {
+    uint32_t ssi_signo;
+    int32_t  ssi_errno;
+    int32_t  ssi_code;
+    uint32_t ssi_pid;
+    uint32_t ssi_uid;
+    int32_t  ssi_fd;
+    uint32_t ssi_tid;
+    uint32_t ssi_band;
+    uint32_t ssi_overrun;
+    uint32_t ssi_trapno;
+    int32_t  ssi_status;
+    int32_t  ssi_int;
+    uint64_t ssi_ptr;
+    uint64_t ssi_utime;
+    uint64_t ssi_stime;
+    uint64_t ssi_addr;
+    uint16_t ssi_addr_lsb;
+    uint16_t _pad2;
+    int32_t  ssi_syscall;
+    uint64_t ssi_call_addr;
+    uint32_t ssi_arch;
+    uint8_t  _pad[28];
+} __attribute__((packed)) signalfd_siginfo_t;
+
+static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
+{
+    if (len < sizeof(signalfd_siginfo_t)) return -EINVAL;
+    signalfd_t *sfd = (signalfd_t *)file->inode->priv;
+    /* signalfd dequeues signals pending for the *reading* task,
+     * not for whoever created the fd — the creator may have exited and been reaped
+     * while a fork/SCM_RIGHTS child still holds the inherited fd. */
+    process_t  *p   = task_current();
+
+    while (1) {
+        /* find+clear under sched_lock so the clear can't race (and lose) a bit a
+         * concurrent poster / nested timer tick OR's into sig_pending. */
+        uint64_t sf = spin_lock_irq(&sched_lock);
+        uint64_t pending = p->sig_pending & sfd->mask;
+        int sig = 0, have = 0;
+        sigqueue_t si;
+        if (pending) {
+            sig = 1;
+            while (sig <= 64 && !((pending >> (sig-1)) & 1)) sig++;
+            p->sig_pending &= ~(1ULL << (sig-1));
+            have = sig_info_take_locked(p, sig, &si);   /* who sent it, and how */
+            sig_from_forget(p, 1ULL << (sig-1));
+            if (have < 0) { have = 0; sig = 0; }   /* a stale timer signal: dropped */
+        }
+        spin_unlock_irq(&sched_lock, sf);
+        if (sig) {
+            signalfd_siginfo_t info;
+            __builtin_memset(&info, 0, sizeof(info));
+            info.ssi_signo = (uint32_t)sig;
+            info.ssi_pid   = (uint32_t)p->pid;
+            if (have) {   /* the sender's record: kill's pid/uid, SIGCHLD's CLD_* and status */
+                info.ssi_code = si.si_code;
+                info.ssi_pid  = (uint32_t)si.si_pid;
+                info.ssi_uid  = (uint32_t)si.si_uid;
+                if (sig == SIGCHLD) info.ssi_status = (int32_t)si.si_value;
+                else { info.ssi_int = (int32_t)si.si_value; info.ssi_ptr = si.si_value; }
+            }
+            return fop_copy_to(buf, &info, sizeof(info)) == 0
+                   ? (ssize_t)sizeof(info) : -14;
+        }
+        if (sfd->flags & O_NONBLOCK) return -EAGAIN;
+        if (task_has_actionable_signal()) return -EINTR;
+        /* event-driven: task_signal wakes the reader when a signal is posted; the
+         * poll_block backstop re-checks otherwise. Off the per-tick blanket wake. */
+        poll_arm();
+        poll_block((uint64_t)-1);
+    }
+}
+
+static int signalfd_poll_vfs(vfs_file_t *file)
+{
+    signalfd_t *sfd = (signalfd_t *)file->inode->priv;
+    return (task_current()->sig_pending & sfd->mask) ? POLLIN : 0;
+}
+
+static int signalfd_close_vfs(vfs_file_t *file)
+{
+    signalfd_t  *sfd = (signalfd_t *)file->inode->priv;
+    kfree(sfd);
+    file->inode->priv = NULL;   /* vfs_close frees the inode and the file (avoid double free) */
+    return 0;
+}
+
+static vfs_fops_t signalfd_fops = {
+    .anon_name = "[signalfd]",
+    .read  = signalfd_read_vfs,
+    .poll  = signalfd_poll_vfs,
+    .close = signalfd_close_vfs,
+};
+
+static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int flags)
+{
+    if (!sigset_size_ok(sigsetsize) || (flags & ~(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
+    uint64_t kmask = 0;
+    if (umask && sigset_from_user(&kmask, umask) != 0) return -EFAULT;
+    /* a read clears what it reports: SIGKILL must not be consumed that way */
+    kmask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+
+    process_t *p = task_current();
+
+    if (fd != -1) {
+        /* a new mask for an existing signalfd, as Linux: the flags stay as the
+         * fd was made, and the fd itself comes back (LTP signalfd01 got 0);
+         * an fd that is not a signalfd is EINVAL, not EBADF (signalfd02) */
+        vfs_file_t *f = fd_get(p->fds, fd);
+        if (!f) return -EBADF;
+        if (!f->inode || f->inode->fops != &signalfd_fops) return -EINVAL;
+        ((signalfd_t *)f->inode->priv)->mask = kmask;
+        return fd;
+    }
+
+    signalfd_t *sfd = kmalloc(sizeof(*sfd));
+    if (!sfd) return -ENOMEM;
+    sfd->mask  = kmask;
+    sfd->flags = flags;
+
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    if (!in) { kfree(sfd); return -ENOMEM; }
+    __builtin_memset(in, 0, sizeof(*in));
+    in->fops     = &signalfd_fops;
+    in->priv     = sfd;
+    in->refcount = 1;
+
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { kfree(sfd); kfree(in); return -ENOMEM; }
+    __builtin_memset(f, 0, sizeof(*f));
+    f->inode    = in;
+    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
+    f->flags = anon_file_flags(flags);
+
+    int newfd = fd_alloc(p->fds, f);
+    if (newfd < 0) { kfree(f); kfree(sfd); kfree(in); return newfd == -1 ? -12 : newfd; }
+    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, newfd, 1);
+    return newfd;
+}
+

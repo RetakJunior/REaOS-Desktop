@@ -1,0 +1,968 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#include <kernel/psi.h>
+#include <kernel/mm/vm.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/time.h>
+#include <kernel/mm/pmm.h>
+#include <kernel/mm/mmu.h>
+#include <kernel/mm/hugetlb.h>
+#include <kernel/mm/oom.h>
+#include <kernel/mm/heap.h>
+#include <kernel/mm/swap.h>
+#include <kernel/irq.h>
+#include <kernel/sync.h>
+#include <kernel/hal.h>
+#include <kernel/lib/string.h>
+#include <kernel/kprintf.h>
+#include <kernel/sched.h>
+#include <kernel/smp.h>
+#include <kernel/vfs.h>
+#include <kernel/cgroup.h>
+#include <kernel/rlimit.h>
+#include <kernel/mm/filecopy.h>
+#include <kernel/vdso.h>
+#include <asm/mmu.h>
+
+/* Buddy retries under memory pressure: 0 → kill the biggest user process so its
+ * exit frees memory, then retry. Bounded so a kill that frees nothing (e.g. the
+ * faulting hog is the victim and only dies on return) can't spin forever. The
+ * caller holds the per-space fault_lock; oom_kill_alloc takes only sched_lock
+ * (fault_lock → sched_lock is the sole order — no ABBA), never fault_lock, so it
+ * cannot self-deadlock. */
+#define OOM_RETRIES 8
+
+/* With swap on, a fault that finds no free page first gives up the lock and
+ * swaps pages out (FAULT_NOMEM back to vm_handle_fault); only a fault that may
+ * kill runs the OOM killer. */
+/* FAULT_MEMCG (vm.h): the cgroup's memory.max refused the charge, and
+ * vm_handle_fault sends that cgroup's pages to swap outside fault_lock and
+ * tries again. On the last try (no swap, or the passes spent) the fault fails,
+ * and with memory.oom.group set the rest of the cgroup is killed with it. */
+#define RECLAIM_PASSES 4
+#define CACHE_WAIT_PASSES 12   /* cgroup_cache_room waits 100 ms in one with only dirty cache */
+
+/* a page for a user address: at its colour (pmm_alloc_colour) */
+static void *vm_alloc_page_oom(uint64_t va, int may_kill)
+{
+	void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
+	for (int i = 0; !pg && may_kill && i < OOM_RETRIES; i++) {
+		if (oom_kill_alloc() != OOM_KILLED_OTHER) break;
+		pg = pmm_alloc_colour(PMM_KEY_VA(va));
+	}
+	return pg;
+}
+
+int64_t pt_pages, pt_pages_other;   /* see pt_pages_add (vm.h) */
+
+static uint64_t kernel_pt_phys;
+static vm_space_t _kernel_vm_space;
+vm_space_t *kernel_vm_space = &_kernel_vm_space;
+
+static uint64_t ioremap_vaddr = ARCH_IOREMAP_BASE;
+
+static spinlock_t vm_lock = SPINLOCK_INIT;
+
+void vm_set_kernel_pt(uint64_t phys)
+{
+	kernel_pt_phys = phys;
+}
+
+void vm_init_kernel(uint64_t root_phys)
+{
+	kernel_pt_phys = root_phys;
+	_kernel_vm_space.root = (uint64_t *)root_phys;
+	_kernel_vm_space.magic = VM_SPACE_MAGIC;
+}
+
+void *ioremap(uint64_t phys_addr, size_t size, uint32_t flags)
+{
+	uint64_t aligned_phys = phys_addr & PAGE_MASK;
+	uint64_t offset       = phys_addr & ~PAGE_MASK;
+	uint64_t aligned_size = (size + offset + PAGE_SIZE - 1) & PAGE_MASK;
+
+	uint64_t f = spin_lock_irq(&vm_lock);
+	uint64_t vaddr = ioremap_vaddr;
+	/* The window runs to the top of the address space and is never given back.
+	 * Past it the cursor wraps to low addresses, whose page tables the kernel
+	 * image shares on x86 (boot pd), and the mapping lands on kernel text. */
+	if (aligned_size >= (uint64_t)((uintptr_t)0 - (uintptr_t)vaddr)) {   /* to the top of a pointer's range */
+		spin_unlock_irq(&vm_lock, f);
+		kprintf(KERN_ERR "mm: ioremap window exhausted, %lu bytes refused\n", (unsigned long)aligned_size);
+		return NULL;
+	}
+	ioremap_vaddr += aligned_size;
+	spin_unlock_irq(&vm_lock, f);
+
+	for (uint64_t i = 0; i < aligned_size; i += PAGE_SIZE) {
+		vm_map(kernel_vm_space, vaddr + i, aligned_phys + i, flags);
+	}
+
+	return (void *)(vaddr + offset);
+}
+
+#define USER_STACK_TOP  ARCH_USER_STACK_TOP
+#define MAX_STACK_SIZE  (ARCH_USER_STACK_PAGES * PAGE_SIZE)   /* the first window; it grows past it (stack_may_grow) */
+
+/* Slot-0 invariant: vm_copy/vm_destroy walk only the top-level user slot (x86
+ * PML4 index 0, aarch64 L0[0]), each covering the first 512 GB of user VA. The
+ * whole user layout — stack top, the 1 GB-hugepage window, and the mmap ceiling
+ * below it — must stay inside that slot, or fork would skip and exit would leak
+ * the mappings above it (a COW-bypass / page leak). */
+#ifndef ARCH_USER_PT_SLOTS
+_Static_assert(ARCH_USER_STACK_TOP <= 0x8000000000UL,
+               "user stack top must stay within page-table slot 0 (512 GB)");
+_Static_assert(HUGE1G_VA_BASE < 0x8000000000UL,
+               "1 GB-hugepage window must stay within page-table slot 0 (512 GB)");
+#else
+_Static_assert(ARCH_USER_STACK_TOP < ARCH_USER_VA_END && HUGE1G_VA_BASE < ARCH_USER_STACK_TOP,
+               "user layout must stay inside the user page-table slots");
+#endif
+
+	/* No mapping — a stack expansion, or a demand fault into an anonymous VMA
+	 * whose pages were dropped (MADV_DONTNEED/FREE) and never re-touched. Both
+	 * fault in a fresh zero page; the anon case maps with the VMA's recorded
+	 * permissions so a read-only region stays read-only. A VMA without VMA_READ
+	 * (PROT_NONE) is not a candidate — leave ret=-1 for SIGSEGV. */
+/* May a fault map this region at all? PROT_WRITE and PROT_EXEC pages are
+ * readable too, as on Linux (x86 has no write-only page, and Linux's
+ * protection_map makes a write-only mapping readable on every arch): only
+ * PROT_NONE refuses. LTP mmap21 maps a file PROT_WRITE, MAP_SHARED and writes
+ * it; REaOS sent SIGSEGV. /proc/PID/maps still shows the -w- asked for. */
+static inline int vma_mappable(const vma_t *v)
+{
+	return (v->flags & (VMA_READ | VMA_WRITE | VMA_EXEC)) != 0;
+}
+
+/* Below the stack's first window: may the stack grow down to vaddr? Up to
+ * RLIMIT_STACK (8 MB before one is set), and only into free space: no mapping
+ * within STACK_GUARD_GAP under it, as Linux keeps its stack_guard_gap. Asked
+ * of the address space itself, so each arch's layout decides how far it goes. */
+static int stack_may_grow(process_t *p, uint64_t vaddr)
+{
+	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
+	if (vaddr >= USER_STACK_TOP || (lim < USER_STACK_TOP && vaddr < USER_STACK_TOP - lim)) return 0;
+	uint64_t lo = vaddr > STACK_GUARD_GAP ? vaddr - STACK_GUARD_GAP : 0;
+	/* any region in [lo, vaddr + PAGE_SIZE) other than the stack's own */
+	for (vma_t *v = vma_first_after_locked(p->vm, lo); v && v->vaddr < vaddr + PAGE_SIZE; v = v->next)
+		if (v->vaddr < USER_STACK_TOP - MAX_STACK_SIZE) return 0;
+	return 1;
+}
+
+/* A fault below a MAP_GROWSDOWN region grows it down to the faulting page, as
+ * Linux expand_stack: if the region under it stays a guard gap (STACK_GUARD_GAP,
+ * Linux's 256 pages) away and the region stays within RLIMIT_STACK. fault_lock
+ * held. The grown region, or NULL. REaOS only grew the main stack, so a thread
+ * stack mapped MAP_GROWSDOWN (LTP mmap18) faulted with SIGSEGV. */
+static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
+{
+	/* the first region above vaddr, which must be the one to grow; the one
+	 * before it in the list is the highest under vaddr */
+	vma_t *g = vma_first_after_locked(p->vm, vaddr);
+	if (!g || g->vaddr <= vaddr || !(g->flags & VMA_GROWSDOWN)) return NULL;   /* in a region, or none to grow */
+	uint64_t below = g->prev ? g->prev->vaddr + g->prev->size : 0;
+	if (below && vaddr - below < STACK_GUARD_GAP) return NULL;
+	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
+	if (g->vaddr + g->size - vaddr > lim) return NULL;
+	p->vm->mapped += g->vaddr - vaddr;
+	g->size += g->vaddr - vaddr;
+	g->vaddr = vaddr;
+	return g;
+}
+
+static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
+{
+	int ret = -1;
+	uint32_t mf = 0;
+	int anon = 1;   /* a private page: it may go to swap */
+	if ((vaddr >= USER_STACK_TOP - MAX_STACK_SIZE && vaddr < USER_STACK_TOP) ||
+	    stack_may_grow(p, vaddr)) {
+		mf = VM_USER | VM_READ | VM_WRITE;
+	} else {
+		vma_t *v = vma_find_locked(p->vm, vaddr);
+		if (v && (v->flags & VMA_ANON) && vma_mappable(v)) {
+			mf = VM_USER | VM_READ;
+			if (v->flags & VMA_WRITE) mf |= VM_WRITE;
+			if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
+			anon = !(v->flags & VMA_SHARED);
+		}
+		if (!mf) {
+			vma_t *g = growsdown_expand(p, vaddr);
+			if (g && vma_mappable(g)) {
+				mf = VM_USER | VM_READ;
+				if (g->flags & VMA_WRITE) mf |= VM_WRITE;
+				if (g->flags & VMA_EXEC)  mf |= VM_EXEC;
+			}
+		}
+	}
+	if (mf) {
+		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
+			return FAULT_MEMCG;
+		void *pg = vm_alloc_page_oom(vaddr, may_kill);
+		if (pg) {
+			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
+			if (anon) anon_page_mark((uint64_t)pg);
+			if (vm_map(p->vm, vaddr, (uint64_t)pg, mf) == 0) {
+				ret = 0;
+			} else {
+				buddy_free((uint64_t)pg, 0);
+				cgroup_uncharge_mem(p->vm, PAGE_SIZE);
+			}
+		} else {
+			cgroup_uncharge_mem(p->vm, PAGE_SIZE);
+			if (!may_kill) ret = FAULT_NOMEM;
+		}
+	}
+	return ret;
+}
+
+	/* 1 GB hugepage COW: copy the whole block (hugetlb pages are
+	 * never split). Shared or sole-owner blocks just go writable. */
+static inline int fault_huge_1g(process_t *p, vma_t *v, uint64_t vaddr, uint64_t paddr)
+{
+	int ret = -1;
+	if (!(v->flags & VMA_WRITE)) return ret;
+	uint64_t base = paddr & HUGE_1G_MASK;
+	uint64_t va1g = vaddr & HUGE_1G_MASK;
+	if (!(v->flags & VMA_SHARED) && huge1g_refcount(base) > 1) {
+		uint64_t nb = huge1g_alloc();
+		if (!nb) return ret;
+		memcpy((void *)PHYS_TO_VIRT(nb), (void *)PHYS_TO_VIRT(base), HUGE_1G_SIZE);
+		if (vm_map_huge_1g(p->vm, va1g, nb, VM_USER | VM_READ | VM_WRITE) == 0) {
+			huge1g_put(base);
+			ret = 0;
+		} else {
+			huge1g_put(nb);
+		}
+	} else {
+		ret = vm_map_huge_1g(p->vm, va1g, base, VM_USER | VM_READ | VM_WRITE);
+	}
+	return ret;
+}
+
+int vm_leaf_kernel_shared(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *pte = arch_pte_find(vs, va);
+	return pte && !swp_pte_is(*pte) && !arch_pte_page(*pte);
+}
+
+/* Write to a page shared after fork: copy it, map the copy writable, and hand
+ * back the old page (*cow_old) to free once fault_lock is dropped. */
+static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, uint32_t cow_exec,
+                                 uint64_t *cow_old, int may_kill)
+{
+	int ret = -1;
+	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
+		return FAULT_MEMCG;
+	void *new_p = vm_alloc_page_oom(vaddr, may_kill);
+	if (!new_p) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return may_kill ? ret : FAULT_NOMEM; }
+	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
+	anon_page_mark((uint64_t)new_p);   /* the copy is this space's own */
+	if (cow_exec)
+		arch_sync_icache_page((uint64_t)new_p, vaddr);
+	if (vm_map(p->vm, vaddr, (uint64_t)new_p, VM_USER | VM_READ | VM_WRITE | cow_exec) == 0) {
+		/* A multithreaded space shares this page table across CPUs: a sibling
+		 * thread may hold a stale writable TLB entry for the old page. Defer the
+		 * free and shoot the other CPUs down past fault_lock — a sibling spinning
+		 * for the lock IRQ-off must be able to ack the IPI. */
+		*cow_old = paddr;
+		ret = 0;
+	} else {
+		pmm_free(new_p);
+		cgroup_uncharge_mem(p->vm, PAGE_SIZE);
+	}
+	return ret;
+}
+
+/* Set around a fault the kernel causes on purpose (the null page selftest):
+ * the error log is for faults nobody expected. */
+static int fault_quiet;
+void vm_fault_quiet(int on) { fault_quiet = on; }
+
+/* The page at vaddr is out on swap (e, read under fault_lock, which the
+ * caller holds): drop the lock and read it in. A PROT_NONE region stays out,
+ * and so does a page the kernel touched under a spinlock: reading may sleep. */
+static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write, uint64_t lf, int may_sleep)
+{
+	int readable = may_sleep;
+	vma_t *v = vma_find_locked(p->vm, vaddr);
+	if (v) readable &= vma_mappable(v);
+	spin_unlock_irq(&p->vm->fault_lock, lf);
+	if (!readable) return -1;
+	int r = swap_fault(p->vm, vaddr, e, is_write);
+	if (r == 0) p->maj_flt++;
+	return r;
+}
+
+#define FAULT_AROUND 16   /* pages: Linux's fault_around_bytes, 64 KB */
+_Static_assert(FAULT_AROUND <= FS_MAP_PAGES_MAX, "a fault-around window must fit one mmap_pages call");
+
+/* The lazily filled file VMA covering vaddr, else NULL (fault_lock held). */
+static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
+{
+	vma_t *v = vma_find_locked(vs, vaddr);
+	return v && v->file ? v : NULL;
+}
+
+/* A fresh page holding the file's bytes at off (zeros past its end): a private
+ * mapping's own page of a file read through read(). 0 with no memory. */
+/* 0 with *ioerr set: the file's read failed, and the page must not go in as
+ * zeros (a program would run them: SIGBUS instead, as Linux's filemap_fault) */
+static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva, int *ioerr)
+{
+	void *pg = pmm_alloc_colour(PMM_KEY_VA(uva));   /* at the colour of where it is mapped */
+	if (!pg) return 0;
+	void *va = (void *)PHYS_TO_VIRT(pg);
+	memset(va, 0, PAGE_SIZE);
+	vfs_file_t tmp = *f;      /* its own position, as mmap_file_copy reads */
+	tmp.pos = (off_t)off;
+	if (vfs_kread(&tmp, va, PAGE_SIZE) < 0) {
+		pmm_free(pg);
+		*ioerr = 1;
+		return 0;
+	}
+	anon_page_mark((uint64_t)pg);
+	return (uint64_t)pg;
+}
+
+/* A page of a file mapping, at its first touch (mmap_file_pages leaves them to
+ * here, as Linux's filemap_fault). The file may read from disk, so fault_lock
+ * (held on entry) is dropped around it, holding the file; then the page goes in
+ * only if the range still maps that file at that offset and no sibling put a
+ * page there first. Shared writable: mapped writable, the file's own page.
+ * Private: read-only, and a write retries into the COW path, which copies it.
+ * A file with no mmap_page (tmpfs, ramfs, ext2 with small blocks; private
+ * mappings only) is read into a page of the mapping's own, charged to it.
+ * Not from a fault taken under a spinlock (may_sleep 0): it cannot read. */
+/* A file's page (tmpfs, a memfd, MAP_SHARED anonymous memory) could not be
+ * had. With memory short, the way out is what Linux does: the flusher writes
+ * dirty data back so its clean cache can be given up (the allocator does that
+ * on every try), and only then the OOM killer. QEMU's display buffer, a memfd,
+ * faulted on a laptop whose cache was full of a test image just written: the
+ * fault had no retry, and QEMU died of SIGSEGV (Casper, 12-19). With memory
+ * to spare the file itself said no (tmpfs size=): that is SIGBUS, not a wait. */
+#define FILE_PAGE_WAITS  100   /* 20 ms each: two flusher passes */
+static uint64_t fault_file_retry(vfs_file_t *f, uint64_t off, int swrite)
+{
+	uint64_t phys = 0;
+	for (int i = 0; !phys; i++) {
+		if (buddy_free_pages() > buddy_total_pages() / 64) break;   /* not memory: the file's limit */
+		if (i < FILE_PAGE_WAITS) {
+			task_sleep_until(kernel_ticks + (TIMER_HZ / 50 ? TIMER_HZ / 50 : 1));
+		} else if (i >= FILE_PAGE_WAITS + OOM_RETRIES || oom_kill_alloc_ex(1) != OOM_KILLED_OTHER) {
+			break;
+		}
+		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	}
+	return phys;
+}
+
+static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, uint64_t lf, int may_sleep)
+{
+	uint64_t page = vaddr & ~(uint64_t)(PAGE_SIZE - 1);
+	if (!may_sleep || !vma_mappable(v) || (is_write && !(v->flags & VMA_WRITE))) {
+		spin_unlock_irq(&vs->fault_lock, lf);
+		return -1;
+	}
+	vfs_file_t *f = v->file;
+	uint64_t off = v->pgoff + (page - v->vaddr);
+	/* Past the page holding a regular file's end: SIGBUS, as Linux (the page
+	 * with the end reads zeros after it). REaOS mapped a page there: LTP mmap13
+	 * got no signal, futex_wake05 read a word of a truncated file. Only a
+	 * regular file has such an end: a device's mapping (a framebuffer, a DRM
+	 * buffer) has size 0 and pages of its own. */
+	if (S_ISREG(f->inode->mode) &&
+	    off >= ((f->inode->size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))) {
+		spin_unlock_irq(&vs->fault_lock, lf);
+		return VM_FAULT_SIGBUS;
+	}
+	int swrite = (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
+	uint32_t mf = VM_USER | VM_READ | (swrite ? VM_WRITE : 0) | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
+	int own = !f->inode->fops->mmap_page;
+	/* fault-around, as Linux maps the cached pages near a fault: the empty
+	 * pages of the aligned window around this one, inside the VMA and the
+	 * file. Only where they cost nothing more than the cache's page (no own
+	 * copy, no block allocated for a shared write). A library's text then
+	 * comes in a window at a time, not a fault a page: an import-heavy CPython
+	 * start was 3% slower than mapping it all at mmap time without it. */
+	uint64_t near[FAULT_AROUND], nphys[FAULT_AROUND];
+	int nn = 0;
+	if (!own && !swrite) {
+		uint64_t lo = page & ~(uint64_t)(FAULT_AROUND * PAGE_SIZE - 1), hi = lo + FAULT_AROUND * PAGE_SIZE;
+		if (lo < v->vaddr) lo = v->vaddr;
+		if (hi > v->vaddr + v->size) hi = v->vaddr + v->size;
+		for (uint64_t a = lo; a < hi && nn < FAULT_AROUND; a += PAGE_SIZE) {
+			if (a == page) continue;
+			if (v->pgoff + (a - v->vaddr) >= f->inode->size) break;   /* past the file's end */
+			if (!arch_vm_get_paddr(vs->root, a)) near[nn++] = a;
+		}
+	}
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&vs->fault_lock, lf);
+
+	int ret = -1;
+	uint64_t phys = 0;
+	if (own) {
+		if (v->flags & VMA_WRITE) mf |= VM_WRITE;   /* the page is this mapping's alone */
+		if (cgroup_charge_mem(vs, NULL, PAGE_SIZE) == 0) {   /* over memory.max: none */
+			int ioerr = 0;
+			phys = file_read_page(f, off, page, &ioerr);
+			if (!phys) cgroup_uncharge_mem(vs, PAGE_SIZE);
+			if (ioerr) ret = VM_FAULT_SIGBUS;
+		}
+	} else {
+		/* a read-only window takes what is cached in one call; the rest, and
+		 * whatever the file cannot give that way, page by page */
+		int batch = !swrite && f->inode->fops->mmap_pages;
+		if (batch) {
+			off_t offs[FAULT_AROUND];
+			uint64_t got[FAULT_AROUND];
+			offs[0] = (off_t)off;
+			for (int i = 0; i < nn && i + 1 < FAULT_AROUND; i++) offs[i + 1] = (off_t)(off + (near[i] - page));
+			if (nn + 1 > FAULT_AROUND) nn = FAULT_AROUND - 1;
+			f->inode->fops->mmap_pages(f, offs, nn + 1, got);
+			phys = got[0];
+			for (int i = 0; i < nn; i++) nphys[i] = got[i + 1];
+		}
+		if (!phys) phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+		if (!phys && may_sleep) phys = fault_file_retry(f, off, swrite);
+		if (!phys) ret = VM_FAULT_SIGBUS;   /* no page for the file: SIGBUS as Linux's shmem, not SIGSEGV */
+		for (int i = 0; i < nn; i++)
+			if (!batch || !nphys[i])
+				nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
+	}
+	for (int i = 0; i < nn; i++)
+		if (nphys[i] && (mf & VM_EXEC)) arch_sync_icache_page(nphys[i], near[i]);
+	if (phys) {
+		if (mf & VM_EXEC) arch_sync_icache_page(phys, page);
+		lf = spin_lock_irq(&vs->fault_lock);
+		vma_t *now = file_vma_at(vs, page);
+		if (arch_vm_get_paddr(vs->root, page)) {
+			ret = 0;                         /* a sibling's fault put it in first */
+		} else if (now && now->file == f && now->pgoff + (page - now->vaddr) == off &&
+		           vm_map(vs, page, phys, mf) == 0) {
+			ret = 0;
+			phys = 0;                        /* the mapping's now */
+		}
+		/* the neighbours, each only into a still empty page of the same mapping */
+		for (int i = 0; i < nn; i++) {
+			if (!nphys[i] || !now || now->file != f || near[i] < now->vaddr ||
+			    near[i] >= now->vaddr + now->size || arch_vm_get_paddr(vs->root, near[i]) ||
+			    now->pgoff + (near[i] - now->vaddr) != off + (near[i] - page))
+				continue;
+			if (vm_map(vs, near[i], nphys[i], mf) == 0) nphys[i] = 0;
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (phys && anon_page_put(phys) && own) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	}
+	for (int i = 0; i < nn; i++)
+		if (nphys[i]) anon_page_put(nphys[i]);
+	fput(f);
+	return ret;
+}
+
+/* A remote access (ptrace, /proc/<pid>/mem) to a file page not touched yet:
+ * bring it in. 1: it is in now. */
+static int file_fault_at(vm_space_t *vs, uint64_t va)
+{
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = file_vma_at(vs, va);
+	if (!v || arch_vm_get_paddr(vs->root, va)) { spin_unlock_irq(&vs->fault_lock, lf); return 0; }
+	return fault_file(vs, v, va, 0, lf, 1) == 0;
+}
+
+/* One try at the fault under the space's fault_lock. may_kill: an allocation
+ * that fails runs the OOM killer; else it returns FAULT_NOMEM. may_sleep: no
+ * spinlock was held at the fault, so a page may be read in from swap. */
+static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kill, int may_sleep)
+{
+	/* Threads share one address space, so two CPUs can fault the same PTE
+	 * at once. Without serialization both would run the COW copy-and-free
+	 * and drop the shared page's refcount twice for one logical reference,
+	 * freeing it while a forked sibling still maps it. Resolve under the
+	 * per-space lock and re-read the PTE so a second arrival sees the
+	 * already-private page and only re-maps it. */
+	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+	uint64_t paddr = arch_vm_get_paddr(p->vm->root, vaddr);
+	int ret = -1;
+	uint64_t cow_old = 0;   /* old COW page to free + shoot down after fault_lock */
+
+	if (!paddr) {
+		uint64_t *pte = arch_pte_find(p->vm, vaddr);
+		if (pte && swp_pte_is(*pte)) return fault_swapped(p, vaddr, *pte, is_write, lf, may_sleep);
+		vma_t *fv = file_vma_at(p->vm, vaddr);
+		if (fv) return fault_file(p->vm, fv, vaddr, is_write, lf, may_sleep);
+		ret = fault_not_present(p, vaddr, may_kill);
+		goto out;
+	}
+
+	/* A read that found the page present lost the race to a sibling's fault on
+	 * the same page: the handlers only come here for a not-present read. */
+	if (!is_write) { ret = 0; goto out; }
+
+	/* Find the VMA covering this page. VMA_SHARED is mapped writable directly
+	 * (not COW'd). A write to a page whose VMA lacks VMA_WRITE is a real
+	 * protection violation — e.g. an mprotect'd read-only region — so leave
+	 * ret = -1 and let the caller raise SIGSEGV. Pages with no VMA (heap/brk)
+	 * fall through to the COW path below. */
+	uint32_t cow_exec = 0;   /* preserve executability across the COW remap */
+	int in_vma = 0;
+	vma_t *v = vma_find_locked(p->vm, vaddr);
+	if (v) {
+		if (v->flags & VMA_EXEC) cow_exec = VM_EXEC;
+		if (v->flags & VMA_HUGE_1G) {
+			ret = fault_huge_1g(p, v, vaddr, paddr);
+			goto out;
+		}
+		if (v->flags & VMA_SHARED) {
+			if (!(v->flags & VMA_WRITE)) goto out;   /* read-only shared: real protection fault */
+			if (v->flags & VMA_MKWRITE) {
+				/* a shared copy of a file: its blocks first (they may need the
+				 * disk, so not under fault_lock); none left is SIGBUS, as Linux */
+				if (!may_sleep) goto out;
+				spin_unlock_irq(&p->vm->fault_lock, lf);
+				if (filecopy_mkwrite(p->vm, vaddr, paddr)) return VM_FAULT_SIGBUS;
+				lf = spin_lock_irq(&p->vm->fault_lock);
+				paddr = arch_vm_get_paddr(p->vm->root, vaddr);
+				v = vma_find_locked(p->vm, vaddr);
+				/* gone or changed meanwhile: the access runs again and faults anew */
+				if (!paddr || !v || !(v->flags & VMA_SHARED) || !(v->flags & VMA_WRITE)) { ret = 0; goto out; }
+			}
+			ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
+			goto out;
+		}
+		if (!(v->flags & VMA_WRITE)) goto out;
+		in_vma = 1;
+	}
+
+	/* Permission fault on a mapped page — COW */
+	page_t *pg = paddr_to_page(paddr);
+	if (!pg) {
+		/* No page behind it: device memory has nothing to copy, so a writable
+		 * mapping of it just goes writable. vm_map keeps its cache type. */
+		if (in_vma) ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
+		goto out;
+	}
+
+	/* The kernel's own page (vDSO, vvar) never goes writable in place: a
+	 * writable private mapping gets its own copy and the page stays where it
+	 * is; with no mapping that allows the write, it is SIGSEGV, as Linux. */
+	if (vm_leaf_kernel_shared(p->vm, vaddr)) {
+		if (in_vma) ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
+		cow_old = 0;
+		goto out;
+	}
+
+	if (pg->refcount > 1) {
+		ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
+	} else {
+		ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
+	}
+
+out:
+	spin_unlock_irq(&p->vm->fault_lock, lf);
+	if (cow_old) {
+		if (vm_tlb_elsewhere(p->vm))
+			arch_tlb_flush_range(p->vm, vaddr, vaddr + PAGE_SIZE);
+		user_page_unmapped(p->vm, cow_old);
+	}
+	return ret;
+}
+
+/* Another CPU may still translate through vs: a thread of it runs there, or the
+ * CPU ran it last and kept its TLB (x86 arch_vm_switch skips the CR3 reload when
+ * the same space comes back, and an idle CPU keeps the last one). A single-threaded
+ * process that migrated away from a CPU and back, past an unmap done meanwhile
+ * without a shootdown, wrote through the stale entry into the freed page: kernel
+ * heap pages zeroed under the syscall fuzzer. */
+int vm_tlb_elsewhere(vm_space_t *vs)
+{
+	if (vs->refcount > 1) return 1;   /* a sibling thread may run there now: shoot down */
+	/* One thread, running here: the others only kept the space's entries from
+	 * before. Forgetting their tag makes their next switch to it reload CR3,
+	 * which flushes; no IPI. */
+	cpu_context_t *self = arch_get_cpu_ctx();
+	for (int i = 0; i < smp_ncpus && i < MAX_CPUS; i++) {
+		cpu_context_t *c = all_cpus[i];
+		if (c && c != self && c->vm_tag == vs->asid)
+			__atomic_store_n(&c->vm_tag, 0, __ATOMIC_RELEASE);
+	}
+	return 0;
+}
+
+/* Unmap [lo, hi) a batch at a time: one shootdown for up to VM_UNMAP_BATCH pages
+ * instead of one per page. A threaded process giving back a 2 GB heap paid half
+ * a million IPI round trips that way, 15 s in the kernel without a yield (found
+ * by test_fuzz). arch_pte_next shows only 4 KB entries; huge mappings go through
+ * vm_unmap in the second pass, which finds the cleared entries empty and so
+ * sends no further IPIs. */
+#define VM_UNMAP_BATCH 128
+void vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	lo &= PAGE_MASK;
+	for (uint64_t va = lo; va < hi; ) {
+		uint64_t old[VM_UNMAP_BATCH];
+		int n = 0;
+		uint64_t *pte = NULL;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		while (n < VM_UNMAP_BATCH && (pte = arch_pte_next(vs, &va, hi))) {
+			if (*pte) { old[n++] = *pte; arch_pte_set(vs, va, pte, 0); }
+			va += PAGE_SIZE;
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (n && vm_tlb_elsewhere(vs)) arch_tlb_flush_range(vs, lo, va);
+		for (int i = 0; i < n; i++) {
+			uint64_t pa = arch_pte_page(old[i]);
+			if (pa) user_page_unmapped(vs, pa);
+			else if (swp_pte_is(old[i])) swap_entry_unmapped(vs, old[i]);
+		}
+		cond_resched();
+	}
+	int steps = 0;
+	for (uint64_t v = lo; v < hi; ) {
+		uint64_t nx = vm_skip_empty(vs, v);
+		if (nx > v) { v = nx; continue; }
+		vm_unmap(vs, v);
+		v += PAGE_SIZE;
+		if ((++steps & 4095) == 0) cond_resched();
+	}
+}
+
+void pagefault_disable(void) { process_t *p = task_current(); if (p) p->pagefault_off++; }
+void pagefault_enable(void)  { process_t *p = task_current(); if (p && p->pagefault_off) p->pagefault_off--; }
+int  pagefault_disabled(void) { process_t *p = task_current(); return p && p->pagefault_off; }
+
+int vm_handle_fault(uint64_t vaddr, int is_write)
+{
+	return vm_handle_fault_irq(vaddr, is_write, 0);
+}
+
+/* irqs_on: the faulting context had interrupts on (a user page, or a syscall
+ * copying user memory). Only then may the fault sleep - reclaim, a swap read:
+ * the exception came in with interrupts off, and a CPU that sleeps with them
+ * off never wakes. They are turned back on for that work, as Linux does. */
+int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
+{
+	vaddr &= PAGE_MASK;
+	/* Only user addresses are resolved here: nothing above user space is
+	 * ever demand-mapped for a process, from either mode, and the page
+	 * tables there are the kernel's, shared by every address space. */
+	if (vaddr >= ARCH_USER_VA_END) return -1;
+	process_t *p = task_current();
+	if (!p || !p->vm) {
+		if (!fault_quiet) kprintf(KERN_ERR "mm: fault with no vm pid=%d\n", p ? (int)p->pid : -1);
+		return -1;
+	}
+	if (p->pagefault_off) return -1;   /* pagefault_disable: the copy's fixup answers EFAULT */
+
+	/* Reclaim may sleep: not for a fault the kernel took under a spinlock. */
+	int may_sleep = irqs_on && spin_held_count() == 0;
+	uint64_t irqf = irq_save();
+	if (may_sleep) { irq_enable(); swap_memory_check(); }
+	int ret;
+	uint64_t maj = p->maj_flt;   /* a swap read in fault_swapped counts major */
+	for (int pass = 0; ; pass++) {
+		int last = !may_sleep || !swap_active() || pass >= RECLAIM_PASSES;
+		ret = fault_resolve(p, vaddr, is_write, last, may_sleep);
+		if (last || (ret != FAULT_NOMEM && ret != FAULT_MEMCG)) break;
+		unsigned psi = psi_enter(PSI_MEM);   /* a fault that waits for reclaim */
+		if (ret == FAULT_MEMCG) {
+			void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
+			if (over) swap_reclaim_cg(over, 64);   /* none: someone else's uncharge made room */
+		} else {
+			swap_reclaim(32, RECLAIM_ANON);
+		}
+		psi_leave(psi);
+	}
+	/* without swap the cgroup's page cache is what can make room: its clean
+	 * blocks, then its dirty ones once the flusher has written them */
+	for (int pass = 0; ret == FAULT_MEMCG && may_sleep && !swap_active() && pass < CACHE_WAIT_PASSES; pass++) {
+		void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
+		if (over && !cgroup_cache_room(over)) break;
+		ret = fault_resolve(p, vaddr, is_write, 1, may_sleep);
+	}
+	if (ret == FAULT_MEMCG) {
+		/* the cgroup could not make room: an OOM in it, as Linux's memcg OOM.
+		 * The group kill walks the task list: only with no lock held. */
+		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE) : NULL;
+		if (over) {
+			cgroup_mem_event(over, CG_MEV_OOM);           /* memory.events: this task goes */
+			cgroup_mem_event(p->cgroup, CG_MEV_OOM_KILL);
+			cgroup_oom_group_kill(p->cgroup, over);
+		}
+		ret = -1;
+	}
+	/* memory.high: a cgroup above it gives pages back, and the task waits,
+	 * before it goes on, as Linux's mem_cgroup_handle_over_high */
+	if (ret == 0 && may_sleep && p->mem_high_due) cgroup_handle_high();
+	if (ret == 0 && p->maj_flt == maj) p->min_flt++;
+	irq_restore(irqf);
+	return ret;
+}
+
+/* Copy between kbuf and another address space, page by page through the direct
+ * map under that space's fault_lock. Nothing is dereferenced by user address, so
+ * an unmapped or read-only target page cannot fault the kernel, and a write
+ * breaks COW in the target rather than reaching its fork relatives. Returns the
+ * bytes copied. Device memory has no direct-map alias and stops the copy. */
+size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int write)
+{
+	process_t *cur = task_current();
+	size_t done = 0;
+	while (done < n) {
+		uint64_t a = va + done, pgva = a & PAGE_MASK;
+		size_t off = a - pgva, chunk = PAGE_SIZE - off;
+		if (chunk > n - done) chunk = n - done;
+		if (!access_ok((void *)a, chunk)) break;
+
+		uint64_t cow_old = 0;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		uint64_t pa = arch_vm_get_paddr(vs->root, pgva);
+		page_t *pg = pa ? paddr_to_page(pa) : NULL;
+		vma_t *hv = vma_find_locked(vs, pgva);
+		uint32_t vf = hv ? hv->flags : 0;
+		/* memfd_secret's pages: only their own mappings reach them (Linux
+		 * refuses get_user_pages on secretmem), so no ptrace, /proc/<pid>/mem
+		 * or process_vm_readv, not even of oneself */
+		if (vf & VMA_SECRET) { spin_unlock_irq(&vs->fault_lock, lf); break; }
+		if (!pg) {
+			spin_unlock_irq(&vs->fault_lock, lf);
+			if (!pa && swap_fault_at(vs, pgva) == 1) continue;   /* was out on swap: read in, again */
+			if (!pa && file_fault_at(vs, pgva)) continue;          /* a file page not touched yet */
+			break;
+		}
+		if (write) {
+			/* A forced write (ptrace, /proc/<pid>/mem) to a mapping without
+			 * write permission must copy the page, which only a private
+			 * mapping may do: a shared one would reach the file (or the
+			 * shared memory) itself, so it is refused, as Linux's
+			 * check_vma_flags refuses FOLL_FORCE on a non-COW mapping. */
+			if ((vf & VMA_HUGE_1G) || ((vf & VMA_SHARED) && !(vf & VMA_WRITE))) {
+				spin_unlock_irq(&vs->fault_lock, lf);
+				break;
+			}
+			/* the kernel's own page: the vDSO is copied for this space alone (a
+			 * debugger's breakpoint), the vvar page is never written, as Linux */
+			int kpage = !(vf & VMA_SHARED) && vm_leaf_kernel_shared(vs, pgva);
+			if (kpage && vdso_vvar_page(pa)) { spin_unlock_irq(&vs->fault_lock, lf); break; }
+			if (!(vf & VMA_SHARED) && (pg->refcount > 1 || kpage)) {
+				void *np = NULL;
+				if (cgroup_charge_mem(vs, cur->cgroup, PAGE_SIZE) == 0) {
+					np = vm_alloc_page_oom(pgva, 1);
+					if (!np) cgroup_uncharge_mem(vs, PAGE_SIZE);
+				}
+				if (!np) { spin_unlock_irq(&vs->fault_lock, lf); break; }
+				memcpy((void *)PHYS_TO_VIRT(np), (void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
+				anon_page_mark((uint64_t)np);
+				/* stays read-only: the target's own next write takes the normal path */
+				uint32_t mf = VM_USER | VM_READ | ((vf & VMA_EXEC) ? VM_EXEC : 0);
+				if (vm_map(vs, pgva, (uint64_t)np, mf) != 0) {
+					pmm_free(np);
+					cgroup_uncharge_mem(vs, PAGE_SIZE);
+					spin_unlock_irq(&vs->fault_lock, lf);
+					break;
+				}
+				cow_old = kpage ? 0 : pa;   /* the kernel's page stays its own */
+				pa = (uint64_t)np;
+			}
+			memcpy((uint8_t *)PHYS_TO_VIRT(pa) + off, (uint8_t *)kbuf + done, chunk);
+			/* a mapped page written through the kernel's view: to memory, for a
+			 * D-cache that can hold the two views apart (MIPS) */
+			arch_clean_dcache((uintptr_t)PHYS_TO_VIRT(pa) + off, chunk);
+			arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa) + off, chunk);   /* a debugger's breakpoint */
+		} else {
+			memcpy((uint8_t *)kbuf + done, (uint8_t *)PHYS_TO_VIRT(pa) + off, chunk);
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (cow_old) {
+			arch_tlb_flush_range(vs, pgva, pgva + PAGE_SIZE);
+			user_page_unmapped(vs, cow_old);
+		}
+		done += chunk;
+	}
+	return done;
+}
+
+/* The caller's page at va, made present (and private and writable for write)
+ * through the normal fault path, then held with one extra reference. A device
+ * that reaches the page by its physical address (a KVM guest's memory through
+ * EPT) cannot take a page fault, so the page must stay where it is: swap and the
+ * 2 MB collapse only move a page nobody else holds. The write fault comes first,
+ * while this reference is not there yet, so it breaks COW rather than copying
+ * the page away from the hold. Hugepage regions are refused: their 4 KB parts
+ * are not separate pages to hold. Returns the physical address, 0 on failure. */
+uint64_t vm_pin_user_page(uint64_t va, int write)
+{
+	process_t *p = task_current();
+	if (!p || !p->vm || !access_ok((void *)va, PAGE_SIZE)) return 0;
+	vm_space_t *vs = p->vm;
+	va &= PAGE_MASK;
+	for (int tries = 0; tries < 3; tries++) {
+		if (vm_handle_fault_irq(va, write, 1) != 0) return 0;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		uint32_t vf = 0;
+		for (vma_t *v = vs->vmas; v; v = v->next)
+			if (va >= v->vaddr && va < v->vaddr + v->size) { vf = v->flags; break; }
+		uint64_t pa = arch_vm_get_paddr(vs->root, va);
+		page_t *pg = pa ? paddr_to_page(pa) : NULL;
+		if ((vf & (VMA_HUGE | VMA_HUGE_1G)) || (pa && (!pg || !(pg->flags & PG_MANAGED)))) {
+			spin_unlock_irq(&vs->fault_lock, lf);
+			return 0;
+		}
+		if (pg && (!write || (vf & VMA_WRITE))) {
+			pmm_pin((void *)pa);
+			spin_unlock_irq(&vs->fault_lock, lf);
+			return pa;
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);   /* swapped out again meanwhile: once more */
+	}
+	return 0;
+}
+
+int vm_fork_any(vm_space_t *vs)
+{
+	for (vma_t *v = vs->vmas; v; v = v->next)
+		if (v->flags & (VMA_DONTFORK | VMA_WIPEONFORK)) return 1;
+	return 0;
+}
+
+int vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c)
+{
+	if (va >= c->start && va < c->end) return c->pol;
+	for (vma_t *v = vs->vmas; v; v = v->next) {
+		if (va < v->vaddr || va >= v->vaddr + v->size) continue;
+		c->start = v->vaddr;
+		c->end = v->vaddr + v->size;
+		c->pol = (v->flags & VMA_DONTFORK) ? FORK_SKIP : (v->flags & VMA_WIPEONFORK) ? FORK_WIPE : FORK_SHARE;
+		return c->pol;
+	}
+	c->start = va & PAGE_MASK;   /* outside every VMA: a share, as before */
+	c->end = c->start + PAGE_SIZE;
+	c->pol = FORK_SHARE;
+	return FORK_SHARE;
+}
+
+uint64_t vm_fork_copy_page(uint64_t pa)
+{
+	void *n = pmm_alloc_colour(pa >> PAGE_SHIFT);   /* the child maps it where the parent has it */
+	if (!n) return 0;
+	memcpy((void *)PHYS_TO_VIRT((uint64_t)n), (const void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
+	anon_page_mark((uint64_t)n);
+	return (uint64_t)n;
+}
+
+/* Drop a vm_pin_user_page hold. vs is the space it was taken in: when this was
+ * the last reference (the owner unmapped the page meanwhile), the memory charge
+ * the owner's unmap left in place goes with it. */
+void vm_unpin_user_page(vm_space_t *vs, uint64_t pa)
+{
+	page_t *pg = paddr_to_page(pa);
+	int anon = pg && (pg->flags & PG_ANON);
+	pmm_unpin((void *)pa);
+	if (anon_page_put(pa) && anon && vs) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* its unmap took it off the resident size */
+}
+
+void vm_activate(void)
+{
+	task_t *t = task_current();
+	if ((uint64_t)t < ARCH_KERNEL_VA_MIN) {
+		kprintf(KERN_ERR "mm: vm_activate bad current=%p\n", t);
+		kpanic("vm_activate: invalid cpu->current");
+	}
+	if (t->vm) {
+		arch_set_user_kstack((uint64_t)t->kstack + KSTACK_SIZE);
+		arch_vm_switch((uint64_t)t->vm->root, t->vm->asid);
+	} else if (kernel_pt_phys) {
+		arch_vm_switch(kernel_pt_phys, 0);
+	}
+}
+
+/* A file shrank to len: every mapping's pages past the page holding the new
+ * end go, as Linux's truncate_pagecache (unmap_mapping_range), private copies
+ * included, so the next touch there is SIGBUS (fault_file) rather than a page
+ * of what the file no longer has. The mappings themselves stay. REaOS left the
+ * pages mapped: a word read after the truncate was the old data. */
+void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
+{
+	uint64_t cut = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	/* mapped nowhere: nothing to walk (each O_TRUNC open of an unmapped file
+	 * walked every address space, IRQs off a space at a time: 150 us an open,
+	 * LTP writev03 ran each filesystem to its time limit) */
+	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return;
+	int n = task_count();
+	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
+	if (!pids) return;
+	int m = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < n; i++) {   /* one per address space: the thread group leaders */
+		process_t *q = task_peek_locked(i);
+		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < m; i++) {
+		process_t *p = proc_get(pids[i]);
+		vm_space_t *vs = p ? p->vm : NULL;
+		uint64_t lo[8], hi[8];
+		int k = 0;
+		if (vs) {
+			uint64_t lf = spin_lock_irq(&vs->fault_lock);
+			for (vma_t *v = vs->vmas; v && k < 8; v = v->next) {
+				if (!v->file || v->file->inode != in || v->pgoff + v->size <= cut) continue;
+				lo[k] = v->vaddr + (cut > v->pgoff ? cut - v->pgoff : 0);
+				hi[k++] = v->vaddr + v->size;
+			}
+			spin_unlock_irq(&vs->fault_lock, lf);
+			for (int j = 0; j < k; j++) vm_unmap_range(vs, lo[j], hi[j]);
+		}
+		proc_put(p);
+	}
+	kfree(pids);
+}
+
+/* The mappings of inode in across every address space (one per process, its
+ * threads share it): only the shared writable ones if writable, and counting
+ * stops at stop_at when that is not 0. Takes the scheduler and each space's
+ * fault lock in turn: call it holding no lock. A SysV segment's attach count
+ * (shm_nattch) is this, as Linux counts a VMA per attachment. */
+int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
+{
+	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return 0;
+	int n = task_count(), found = 0;
+	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
+	if (!pids) return 0;
+	int m = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < n; i++) {
+		process_t *q = task_peek_locked(i);
+		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < m && (!stop_at || found < stop_at); i++) {
+		process_t *p = proc_get(pids[i]);
+		vm_space_t *vs = p ? p->vm : NULL;
+		if (vs) {
+			uint64_t lf = spin_lock_irq(&vs->fault_lock);
+			for (vma_t *v = vs->vmas; v && (!stop_at || found < stop_at); v = v->next)
+				found += v->file && v->file->inode == in &&
+				         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
+			spin_unlock_irq(&vs->fault_lock, lf);
+		}
+		proc_put(p);
+	}
+	kfree(pids);
+	return found;
+}
+
+/* Whether any address space maps inode shared and writable (F_SEAL_WRITE says
+ * EBUSY then, as Linux's mapping_writably_mapped). */
+int vm_file_shared_writable(vfs_inode_t *in) { return vm_file_vma_count(in, 1, 1) > 0; }
+
+/* arches that do not walk their tables for it report none */
+__attribute__((weak)) void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves)
+{
+	(void)vs;
+	*tables = 0;
+	*empty_leaves = 0;
+}

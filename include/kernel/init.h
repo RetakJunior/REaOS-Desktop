@@ -1,0 +1,48 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#ifndef KERNEL_INIT_H
+#define KERNEL_INIT_H
+
+/* Boot entry points that have no subsystem header of their own, called once
+ * from kernel_main() (kernel/main.c) or the board code, and the values the boot
+ * code hands over. Read top to bottom, this is what boot starts. */
+
+#include <uapi/types.h>
+
+extern char     __kernel_phys_end;               /* linker script */
+/* the image's parts, physical (linker script): code from start, read-only data
+ * from rodata to rodata_end, data to bss, bss to __kernel_phys_end */
+extern char     __kernel_phys_start, __kernel_rodata_phys, __kernel_rodata_phys_end, __kernel_bss_phys;
+extern uint64_t _dtb_ptr;                        /* boot.S: device tree from firmware */
+extern uint64_t boot_initrd_start;               /* initramfs found by the boot code */
+extern uint64_t boot_initrd_size;
+
+void initrd_init(void);
+void initrd_panic_note(void);                    /* the initramfs, in a line for the panic screen */
+void fbdev_init(void);                           /* /dev/fb0 */
+void drm_init(void);                             /* /dev/dri: KMS on the firmware's mode */
+void thermal_guard_init(void);                   /* package temperature limit */
+void casper_ec_init(void);                       /* Casper EC "OS present" flags, off by default */
+void ec_keys_init(void);                         /* Fn keys that are EC events (x86, after casper_ec_init) */
+void rescue_init(void);                          /* udp rescue channel + /dev/rescue */
+void claim_init(void);                           /* /dev/claim: visible resource claims */
+void pty_init(void);
+/* kernel.pty.{max,nr}, for /proc/sys/kernel/pty (kernel/fs/pty.c) */
+int  pty_sysctl_max(void);
+int  pty_sysctl_nr(void);
+int  pty_sysctl_set_max(int v);
+
+/* platform drivers, started from board_drivers_register() */
+void virtio_net_pci_init(void);
+void ahci_init(void);
+void nvme_init(void);
+void xhci_init(void);
+void rtl8168_init(void);
+void e1000_init(void);
+void rtw8723_init(void);
+void mt7922_init(void);           /* MediaTek MT7922 Wi-Fi: probe and register bring-up */
+void bcmgenet_init(void);                        /* Pi 4 built-in gigabit ethernet */
+
+#endif

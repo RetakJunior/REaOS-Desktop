@@ -1,0 +1,89 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#ifndef PMM_H
+#define PMM_H
+
+#include <uapi/types.h>
+#include <kernel/mm/mmu.h>
+
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
+#endif
+
+typedef struct page {
+	uint32_t refcount;
+	uint32_t flags;
+	union {
+		uint64_t free_next;   /* buddy free-list link (page index; valid only while free) */
+		uint64_t swap;        /* PG_SWAPCACHE: the swap entry of its slot (kernel/mm/swap.c) */
+	};
+	uint64_t free_prev;
+} page_t;
+
+#define PG_MANAGED  (1 << 0)
+#define PG_CACHED   (1 << 1)   /* order-0 page parked in a per-CPU buddy magazine */
+#define PG_ANON       (1 << 2)   /* private anonymous page: may be swapped (kernel/mm/swap.c) */
+#define PG_SWAPCACHE  (1 << 3)   /* in the swap cache; .swap names its slot */
+#define PG_SWAPREAD   (1 << 4)   /* being read from swap: wait on swap_wait */
+#define PG_SWAPWRITE  (1 << 5)   /* being written to swap: stays in the cache meanwhile */
+
+extern page_t *mem_map;
+
+uint64_t pmm_init(uint64_t mem_start, uint64_t mem_limit);
+void pmm_free_region(uint64_t addr, uint64_t size);
+void *pmm_alloc(void);
+int  pmm_free(void *page);   /* 1 if that was the last reference */
+void pmm_hold(void *page);
+/* A hold for a device that reaches the page by its physical address (KVM's EPT):
+ * one reference plus PMM_PIN_BIAS, as Linux's FOLL_PIN, so the page is seen to
+ * be pinned (pmm_maybe_pinned) without a field of its own. Fork then copies it
+ * for the child rather than sharing it copy-on-write, which would leave the
+ * device on a page its owner no longer has. pmm_unpin takes the bias back and
+ * leaves the plain reference for the caller to drop. */
+#define PMM_PIN_BIAS 1024u
+void pmm_pin(void *page);
+void pmm_unpin(void *page);
+int  pmm_maybe_pinned(uint64_t paddr);
+long pmm_free_block(uint64_t phys, int order);
+
+page_t *paddr_to_page(uint64_t paddr);
+uint64_t page_to_paddr(page_t *page);
+
+uint64_t pmm_free_pages(void);
+
+/* Cache colours. Where the data cache is indexed by virtual address and a way
+ * spans more than a page (the BMIPS4350: 16 KB ways over 4 KB pages), a page
+ * sits in the cache by the low bits of the page number it is reached through:
+ * its colour. Two views of one page at different colours are two copies that
+ * do not see each other's stores. The kernel reaches every page at its
+ * physical colour, so a page a task maps at an address of the same colour is
+ * seen alike by both; a file page takes the colour of its index, and mmap
+ * places shared and file mappings so every task maps it there too.
+ *
+ * pmm_colours: how many (arch_cache_colours; 1 where caches do not alias, and
+ * the rest is a plain allocation). pmm_alloc_colour: an order-0 page of the
+ * colour of key, a page number (PMM_KEY_VA(va), or a file page index); another
+ * colour only when none is free, counted in pmm_colour_miss (/proc/vmstat
+ * colour_alloc_miss). pmm_colour_map_miss counts user mappings made at a
+ * colour other than the page's (colour_map_miss), which the arch has to keep
+ * coherent the slow way. */
+uint32_t arch_cache_colours(void);
+uint32_t pmm_colours(void);
+void    *pmm_alloc_colour(uint64_t key);
+#define  PMM_KEY_VA(va) ((uint64_t)(va) >> PAGE_SHIFT)
+static inline int pmm_colour_same(uint64_t a, uint64_t b)
+{
+	return ((a ^ b) & (pmm_colours() - 1)) == 0;   /* two page numbers */
+}
+extern volatile uint64_t pmm_colour_miss, pmm_colour_map_miss;
+
+/* Code just written to the page at pa through the kernel's view, for a task
+ * that runs it at uva: made visible to instruction fetch there. Knowing uva,
+ * an arch whose caches are indexed by virtual address maintains one page's
+ * lines rather than the whole cache. Default: arch_sync_icache on the kernel's
+ * view (kernel/optional.c). */
+void arch_sync_icache_page(uint64_t pa, uint64_t uva);
+
+#endif
