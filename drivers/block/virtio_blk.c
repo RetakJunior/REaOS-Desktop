@@ -65,6 +65,11 @@ typedef struct {
 /* ── blk request header ──────────────────────────────────────── */
 #define VIRTIO_BLK_T_IN   0   /* read */
 #define VIRTIO_BLK_T_OUT  1   /* write */
+#define VIRTIO_BLK_T_FLUSH 4
+#define VIRTIO_BLK_T_GET_ID 8
+#define VIRTIO_BLK_F_RO    (1U << 5)
+#define VIRTIO_BLK_F_FLUSH (1U << 9)
+#define VIRTIO_BLK_ID_BYTES 20
 
 typedef struct {
 	uint32_t type;
@@ -86,6 +91,8 @@ typedef struct {
 	uint8_t *req_page;
 
 	uint16_t last_used_idx;
+	uint16_t queue_size;
+	int failed;
 } vblk_priv_t;
 
 static uint8_t vblk_vring[3 * 4096] __attribute__((aligned(4096)));
@@ -100,7 +107,6 @@ static block_device_t g_dev;
 static void     vio_outb(uint16_t base, uint8_t  reg, uint8_t  v) { outb((uint16_t)(base+reg), v); }
 static void     vio_outw(uint16_t base, uint8_t  reg, uint16_t v) { outw((uint16_t)(base+reg), v); }
 static void     vio_outl(uint16_t base, uint8_t  reg, uint32_t v) { outl((uint16_t)(base+reg), v); }
-static uint8_t  vio_inb(uint16_t base,  uint8_t  reg) { return inb((uint16_t)(base+reg)); }
 static uint16_t vio_inw(uint16_t base,  uint8_t  reg) { return inw((uint16_t)(base+reg)); }
 #else
 static void     vio_outb(uint16_t b, uint8_t r, uint8_t  v)  { (void)b;(void)r;(void)v; }
@@ -126,55 +132,59 @@ static int vblk_used_moved(void *arg)
 	return *(volatile uint16_t *)&p->used->idx != p->last_used_idx;
 }
 
+/* All requests share one bounce buffer and ring, serialized by block.c.
+ * FLUSH has no data descriptor. GET_ID returns at most 20 bytes, not a sector. */
+static int vblk_request(vblk_priv_t *p, uint32_t type, uint64_t lba, uint32_t bytes)
+{
+	if (p->failed) return -1;
+	virtio_blk_req_t *hdr = (virtio_blk_req_t *)p->req_page;
+	volatile uint8_t *stat = p->req_page + 16;
+	hdr->type = type;
+	hdr->ioprio = 0;
+	hdr->sector = lba;
+	*stat = 0xff;
+
+	uint64_t addr = VIRT_TO_PHYS((uint64_t)p->req_page);
+	p->desc[0] = (vring_desc_t){addr, 16, VRING_DESC_F_NEXT, bytes ? 1 : 2};
+	if (bytes) {
+		p->desc[1] = (vring_desc_t){VIRT_TO_PHYS((uint64_t)vblk_data), bytes,
+			VRING_DESC_F_NEXT | (type == VIRTIO_BLK_T_OUT ? 0 : VRING_DESC_F_WRITE), 2};
+	}
+	p->desc[2] = (vring_desc_t){addr + 16, 1, VRING_DESC_F_WRITE, 0};
+	uint16_t idx = p->avail->idx;
+	p->avail->ring[idx % p->queue_size] = 0;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	p->avail->idx = (uint16_t)(idx + 1);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
+
+	if (block_wait(vblk_used_moved, p, 30000000000ULL) != 0) {
+		/* Never reuse buffers while an earlier command may still be in flight. */
+		p->failed = 1;
+		kprintf(KERN_ERR "virtio_blk: timeout op=%u lba=%llu\n", type, lba);
+		return -1;
+	}
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	p->last_used_idx = p->used->idx;
+	if (*stat && type != VIRTIO_BLK_T_GET_ID)
+		kprintf(KERN_ERR "virtio_blk: error op=%u lba=%llu status=%u\n", type, lba, *stat);
+	return *stat ? -1 : 0;
+}
+
+static int vblk_flush(block_device_t *dev)
+{
+	return vblk_request(dev->priv, VIRTIO_BLK_T_FLUSH, 0, 0);
+}
+
 static int vblk_xfer(vblk_priv_t *p, int write, uint64_t lba, uint8_t *buf, uint64_t count)
 {
 	while (count) {
 		uint32_t n = count < VBLK_MAX_SECT ? (uint32_t)count : VBLK_MAX_SECT;
-		virtio_blk_req_t *hdr  = (virtio_blk_req_t *)p->req_page;
-		uint8_t          *stat = p->req_page + 16;
-		hdr->type   = write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
-		hdr->ioprio = 0;
-		hdr->sector = lba;
-		*stat       = 0xFF;
-		if (write) memcpy(vblk_data, buf, (size_t)n * 512);
-
-		uint64_t phys_req  = VIRT_TO_PHYS((uint64_t)p->req_page);
-		uint64_t phys_data = VIRT_TO_PHYS((uint64_t)vblk_data);
-		p->desc[0].addr  = phys_req;               /* header: the device reads it */
-		p->desc[0].len   = 16;
-		p->desc[0].flags = VRING_DESC_F_NEXT;
-		p->desc[0].next  = 1;
-		p->desc[1].addr  = phys_data;              /* data: read by the device on a write */
-		p->desc[1].len   = n * 512;
-		p->desc[1].flags = VRING_DESC_F_NEXT | (write ? 0 : VRING_DESC_F_WRITE);
-		p->desc[1].next  = 2;
-		p->desc[2].addr  = phys_req + 16;          /* status: the device writes it */
-		p->desc[2].len   = 1;
-		p->desc[2].flags = VRING_DESC_F_WRITE;
-		p->desc[2].next  = 0;
-
-		uint16_t avail_idx = p->avail->idx;
-		p->avail->ring[avail_idx % VRING_Q] = 0;
-		__asm__ volatile("" ::: "memory");
-		p->avail->idx = (uint16_t)(avail_idx + 1);
-		__asm__ volatile("" ::: "memory");
-		vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
-
-		/* a short spin, then sleep (block_wait): a CPU spinning here starves
-		 * the host thread that serves the queue (12-21: 5-15 s per request in
-		 * a loaded TCG boot, softlockups the whole time) */
-		if (block_wait(vblk_used_moved, p, 30000000000ULL) != 0) {
-			kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba);
+		if (write) memcpy(vblk_data, buf, n * 512);
+		if (vblk_request(p, write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN, lba, n * 512))
 			return -1;
-		}
-		p->last_used_idx = p->used->idx;
-		__asm__ volatile("" ::: "memory");
-		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: %s error lba=%llu status=%u\n", write ? "write" : "read", lba, *stat);
-			return -1;
-		}
-		if (!write) memcpy(buf, vblk_data, (size_t)n * 512);
-		lba += n; buf += (size_t)n * 512; count -= n;
+		if (!write) memcpy(buf, vblk_data, n * 512);
+		lba += n; buf += n * 512; count -= n;
 	}
 	return 0;
 }
@@ -217,8 +227,8 @@ void virtio_blk_init(void)
 	vio_outb(iobase, VIRTIO_STATUS, VIRTIO_STATUS_ACK);
 	vio_outb(iobase, VIRTIO_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
-	/* accept all device features */
-	uint32_t features = vio_inw(iobase, VIRTIO_DEV_FEATURES);
+	/* Only advertise the operations implemented below. */
+	uint32_t features = vio_inw(iobase, VIRTIO_DEV_FEATURES) & (VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_RO);
 	vio_outl(iobase, VIRTIO_DRV_FEATURES, features);
 
 	/* read capacity (2 × 32-bit little-endian, device-specific region at +0x14) */
@@ -229,14 +239,17 @@ void virtio_blk_init(void)
 	/* set up virtqueue 0 */
 	vio_outw(iobase, VIRTIO_QUEUE_SEL, 0);
 	uint16_t qsz = vio_inw(iobase, VIRTIO_QUEUE_SIZE);
-	if (qsz == 0 || qsz > VRING_Q) qsz = VRING_Q;
+	if (qsz < 3 || qsz > VRING_Q || (qsz & (qsz - 1))) {
+		vio_outb(iobase, VIRTIO_STATUS, VIRTIO_STATUS_FAILED);
+		return;
+	}
 
 	memset(vblk_vring, 0, sizeof(vblk_vring));
 	memset(vblk_req,  0, sizeof(vblk_req));
 
 	vring_desc_t  *desc  = (vring_desc_t  *)vblk_vring;
-	vring_avail_t *avail = (vring_avail_t *)(vblk_vring + 4096);
-	vring_used_t  *used  = (vring_used_t  *)(vblk_vring + 8192);
+	vring_avail_t *avail = (vring_avail_t *)(vblk_vring + sizeof(vring_desc_t) * qsz);
+	vring_used_t  *used  = (vring_used_t  *)(vblk_vring + (qsz == 256 ? 8192 : 4096));
 
 	/* Polled driver: an unacknowledged interrupt would hold a shared PCI line
 	 * asserted and storm whichever device enabled it. */
@@ -257,14 +270,22 @@ void virtio_blk_init(void)
 	g_priv.used          = used;
 	g_priv.req_page      = req_page;
 	g_priv.last_used_idx = 0;
+	g_priv.queue_size = qsz;
+	g_priv.failed = 0;
 
 	memset(&g_dev, 0, sizeof(g_dev));
 	memcpy(g_dev.name, "vda", 4);   /* Linux's virtio_blk name: udev's disk rules match vd* */
 	g_dev.size_blocks = capacity;
 	g_dev.read        = vblk_read;
-	g_dev.write       = vblk_write;
+	g_dev.write       = (features & VIRTIO_BLK_F_RO) ? NULL : vblk_write;
+	g_dev.flush       = (features & VIRTIO_BLK_F_FLUSH) ? vblk_flush : NULL;
 	g_dev.priv        = &g_priv;
 
+	/* Supply the serial to the existing identity-based write policy.
+	 * A read-only backend must never acquire a writable identity. */
+	if (!(features & VIRTIO_BLK_F_RO) &&
+	    vblk_request(&g_priv, VIRTIO_BLK_T_GET_ID, 0, VIRTIO_BLK_ID_BYTES) == 0)
+		block_copy_serial(g_dev.serial, sizeof g_dev.serial, (char *)vblk_data, VIRTIO_BLK_ID_BYTES);
 	if (block_device_register(&g_dev) == 0)
 		kprintf(KERN_INFO "virtio_blk: %llu MB at io 0x%x\n",
 		        capacity >> 11, iobase);

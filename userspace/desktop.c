@@ -30,7 +30,7 @@ static void keyboard(unsigned char c)
 {
     static const struct { const char *seq; int code; } keys[] = {
         {"[A",UP}, {"[B",DOWN}, {"[C",RIGHT}, {"[D",LEFT}, {"[H",HOME}, {"[F",END},
-        {"[3~",DEL}, {"[5~",PGUP}, {"[6~",PGDOWN}, {"[57444u",MENU}, {"OP",MENU},
+        {"[3~",DEL}, {"[5~",PGUP}, {"[6~",PGDOWN}, {"[57444u",MENU}, {"OP",MENU}, {"OQ",F2},
         {"[1;3S",QUIT}, {"[24~",17}, {"\t",SWITCH}
     };
     if (pending) {
@@ -52,6 +52,7 @@ static void keyboard(unsigned char c)
 
 static void session(int mouse)
 {
+    load_preferences();
     mx = width/2;
     my = height/2;
     render();

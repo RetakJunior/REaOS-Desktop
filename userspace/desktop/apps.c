@@ -7,7 +7,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-static int layout;
+static bool storage_page;
 static struct utsname info;
 static double total;
 static int operation;
@@ -80,8 +80,17 @@ static void draw_calc(Box b)
     }
 }
 
+void open_storage(void)
+{
+    launch(PREFS);
+    storage_page=true;
+    puts("desktop: storage view");
+    fflush(stdout);
+}
+
 static void draw_settings(Box b)
 {
+    if (storage_page) { draw_storage(b); return; }
     text(b.x+22,b.y+17,BOLD,INK,"Masaüstü arka planı");
     const char *wall[]={"786143.jpg","Gece","Petrol"};
     int w=(b.w-39)/3;
@@ -93,7 +102,9 @@ static void draw_settings(Box b)
     text(b.x+22,b.y+192,NORMAL,INK,"Klavye düzeni");
     button((Box){b.x+b.w-240,b.y+183,102,35},"Türkçe Q",KEYMAP,1,layout==1);
     button((Box){b.x+b.w-129,b.y+183,105,35},"ABD",KEYMAP,0,layout==0);
-    text(b.x+22,b.y+243,SMALL,DIM,"Değişiklikler bu masaüstü oturumu için geçerlidir.");
+    rect((Box){b.x+22,b.y+230,b.w-44,1},HAIR);
+    text(b.x+22,b.y+246,SMALL,DIM,persistent?"Ayarlar Ev diskine kaydedilir.":"Ayarlar geçici bellekte tutulur.");
+    button((Box){b.x+b.w-140,b.y+239,116,31},"Depolama",STORAGE,1,false);
 }
 
 /* Snapshot /proc on demand so a redraw while dragging doesn't reread every
@@ -175,7 +186,7 @@ static void draw_system(Box b)
     char resolution[48];
     snprintf(resolution,sizeof resolution,"%d × %d   /   %d bit",width,height,depth);
     const char *labels[]={"Çekirdek","Mimari","Ekran","Oturum","Derleme"};
-    const char *values[]={info.release,info.machine,resolution,"Canlı   /   RAM",info.version};
+    const char *values[]={info.release,info.machine,resolution,persistent ? "Kalıcı   /   ext3" : "Geçici   /   RAM",info.version};
     for (int i=0; i<5; i++) {
         int y=b.y+116+31*i;
         text(b.x+24,y,SMALL,DIM,labels[i]);
@@ -189,12 +200,7 @@ void app_open(int id)
     if (id==NOTES || id==FILES) doc_open(id);
     if (id==SYSTEM) { uname(&info); tasks=false; }
     if (id==CALC) reset();
-    if (id==PREFS) {
-        char c;
-        int fd=open("/sys/kernel/keymap",O_RDONLY);
-        layout=fd>=0 && read(fd,&c,1)==1 && c=='t';
-        if (fd>=0) close(fd);
-    }
+    if (id==PREFS) storage_page=false;
 }
 
 void app_draw(int id, Box b)
@@ -217,19 +223,14 @@ void app_click(Hit item, bool twice)
         else page+=item.arg<0 ? -1 : 1;
         break;
     case DIGIT: calculate(item.arg); break;
-    case BACKDROP: background=item.arg; break;
-    case SHOW_ICONS: show_icons=!show_icons; break;
-    case KEYMAP: {
-        int fd=open("/sys/kernel/keymap",O_WRONLY);
-        if (fd>=0 && write(fd,item.arg?"tr":"us",2)==2) {
-            layout=item.arg;
-            printf("desktop: keymap %s\n",layout ? "tr" : "us");
-            fflush(stdout);
-        }
-        else toast("Klavye değiştirilemedi");
-        if (fd>=0) close(fd);
+    case BACKDROP: background=item.arg; save_preferences(); break;
+    case SHOW_ICONS: show_icons=!show_icons; save_preferences(); break;
+    case KEYMAP: if (change_layout(item.arg)) save_preferences(); break;
+    case STORAGE: storage_page=item.arg; break;
+    case BROWSE_HOME: browse_home(); break;
+    case FLUSH_HOME:
+        if (save_notes()) toast(sync_home()?"Disk güncel":"Diske yazılamadı");
         break;
-    }
     default: doc_click(item,twice); break;
     }
 }

@@ -1,11 +1,12 @@
 REaOS'a hoş geldin!
 
-Soldaki bir simgeye çift tıkla veya alttaki çiçeğe bas.
+Soldaki simgelere çift tıkla veya çiçeğe bas.
 F1 menüyü açar. Tab pencereler arasında geçiş yapar.
 Ctrl+E Dosyalar, Ctrl+T Terminal, Ctrl+N Not Defteri.
-Ctrl+D masaüstünü gösterir. Alt+F4 pencereyi kapatır.
-F12 ile konsola dönebilirsin.
+F2 seçili öğeyi yeniden adlandırır. Bir metin dosyasını
+Ctrl+C ile kopyala, başka bir klasöre Ctrl+V ile yapıştır.
+Ctrl+S notu kaydeder. İlk notun /root/Not.txt olur.
 
-Not Defteri'nde Ctrl+S, /root/Not.txt dosyasını kaydeder.
-Canlı oturum RAM'de çalışır. Sanal makineyi kapattığında
-dosyalar ve ayarlar sıfırlanır.
+Görev çubuğunda "Kalıcı disk" görünüyorsa Ev klasörü ve
+ayarların saklanır. Geçici oturumda kapanınca silinir.
+Çıkarken çiçeğe basıp Kapat'ı seç.

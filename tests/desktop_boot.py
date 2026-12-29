@@ -1,15 +1,17 @@
-"""REaOS C kernel smoke test. Only an optical drive, no network or host mounts."""
+"""Cold-boot desktop tests with an optical drive and private disposable image copies."""
 import argparse
 from pathlib import Path
 import os
 import re
+import hashlib
+import shutil
 import subprocess
 import tempfile
 import time
 
 
-def run(iso, firmware):
-    folder = Path(tempfile.mkdtemp(prefix=firmware+"-", dir=iso.parent))
+def run(iso, firmware, phase, disk=None):
+    folder = Path(tempfile.mkdtemp(prefix=f"{firmware}-{phase}-", dir=iso.parent))
     print(folder, flush=True)
     serial = folder / "boot.log"
     command = [
@@ -19,6 +21,12 @@ def run(iso, firmware):
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-serial", "file:boot.log", "-monitor", "stdio", "-cdrom", str(iso),
     ]
+    if disk:
+        if not disk.is_file() or disk.is_symlink() or disk.parent.parent != iso.parent:
+            raise ValueError("Only a disposable test image may be attached")
+        serial_id = "OTHER" if phase == "foreign" else "REAOS-HOME-V1"
+        command += ["-drive", f"if=none,id=home,format=raw,cache=writethrough,file={disk}",
+                    "-device", "virtio-blk-pci,disable-modern=on,drive=home,serial="+serial_id]
     if firmware == "uefi":
         for part in ("CODE", "VARS"):
             fd = Path("/usr/share/OVMF") / f"OVMF_{part}_4M.fd"
@@ -96,6 +104,18 @@ def run(iso, firmware):
                 assert len(data) == w*h*3
                 return data
 
+        def poweroff():
+            click(55, h-27)
+            expect("desktop: menu")
+            click(254, bar-34)
+            expect("desktop: power dialog")
+            capture("power")
+            click(w//2+120, bar//2+55)
+            if vm.wait(timeout=18):
+                raise RuntimeError("QEMU shutdown failed")
+            log = serial.read_text(errors="replace")
+            assert "init: poweroff" in log and "PANIC" not in log, log[-500:]
+
         try:
             ready = expect("REaOS desktop ready", 50)
             mode = re.search(r"ready (\d+)x(\d+)x(\d+) mouse=1", ready)
@@ -104,6 +124,48 @@ def run(iso, firmware):
             print(f"{firmware} {w}x{h}x{depth}", flush=True)
             px, py = w//2, h//2
             bar = h-54
+            attached = phase in ("write", "restore")
+            assert ("REaOS home: persistent" if attached else "REaOS home: ram") in ready
+            assert ("storage=disk" if attached else "storage=ram") in ready
+            if phase in ("foreign", "invalid", "ram"):
+                if phase != "ram":
+                    assert "REaOS home: rejected image" in ready
+                press("ctrl-n")
+                expect("desktop: open Not Defteri")
+                keys("ram\n")
+                press("ctrl-s")
+                expect("desktop: saved 4 bytes")
+                poweroff()
+                print(f"{firmware} {phase} PASS", flush=True)
+                return
+            if phase == "restore":
+                assert "background=1 icons=0 keyboard=tr" in ready
+                assert capture("restored")[:3] == bytes.fromhex("10213c")
+                click(w-202, h-30)
+                expect("desktop: storage view")
+                capture("storage")
+                click((w-478)//2+395, (bar-330)//2+68)
+                click((w-478)//2+395, (bar-330)//2+239)
+                expect("desktop: keymap us")
+                press("f12")
+                expect("/ $ ")
+                for cmd, reply in [
+                    ("cat /proc/mounts", "/dev/vda /root ext3 rw,nosuid,nodev,noexec"),
+                    ("ls /root", "belgeler/"),
+                    ("cat /root/belgeler/ikinci.txt", "test\nv3\n"),
+                    ("cat /root/Not.txt", "reaos live\n"),
+                    ("cat /root/ikinci.txt", "test\nv3\n"),
+                ]:
+                    keys(cmd+"\n")
+                    expect("\n"+reply)
+                    expect("/ $ ")
+                capture("readback")
+                keys("desktop\n")
+                expect("REaOS desktop ready")
+                px, py = w//2, h//2
+                poweroff()
+                print(f"{firmware} {phase} PASS", flush=True)
+                return
             desktop = capture("desktop")
             assert len(set(desktop[::301])) > 110, "wallpaper missing"
             click(60, 48, twice=True)
@@ -112,6 +174,9 @@ def run(iso, firmware):
             y = max(12, (bar-415)//2-28)
             click(x+570, y+64)
             expect("desktop: mkdir ok")
+            press("f2")
+            keys("belgeler\n")
+            expect("desktop: renamed")
             capture("files")
             click(x+220, y+170, twice=True)
             expect("desktop: open Not Defteri")
@@ -150,8 +215,17 @@ def run(iso, firmware):
             keys("test\n")
             press("ctrl-s")
             expect("desktop: saved 5 bytes")
+            keys("v3\n")
+            press("ctrl-s")
+            expect("desktop: saved 8 bytes")
             press("ctrl-w")
             expect("desktop: close Not Defteri")
+            click(x+220, y+238)
+            press("ctrl-c")
+            click(x+220, y+138, twice=True)
+            press("ctrl-v")
+            expect("desktop: pasted")
+            capture("copied")
             # Launch the image's native uname through its file association.
             click(x+58, y+176)
             click(x+240, y+304, twice=True)
@@ -179,6 +253,10 @@ def run(iso, firmware):
             click(w-170, 174)
             expect("desktop: open Ayarlar")
             ax, ay = (w-478)//2, (bar-330)//2
+            click(w-202, h-30)
+            expect("desktop: storage view")
+            capture("volume")
+            click(ax+395, ay+68)
             click(ax+212, ay+105)
             dark = capture("settings")
             assert dark[:3] == bytes.fromhex("10213c")
@@ -201,13 +279,13 @@ def run(iso, firmware):
             expect("REaOS shell", 50)
             expect("/ $ ")
             keys("uname -a\n")
-            expect("REaOS 0.0.2")
+            expect("REaOS 0.0.3")
             expect("/ $ ")
             keys("cat /root/Not.txt\n")
             expect("cat /root/Not.txt\nreaos live\n")
             expect("/ $ ")
             keys("cat /root/ikinci.txt\n")
-            expect("cat /root/ikinci.txt\ntest\n")
+            expect("cat /root/ikinci.txt\ntest\nv3\n")
             expect("/ $ ")
             keys("cat /etc/os-release\n")
             expect('NAME="REaOS"')
@@ -226,14 +304,19 @@ def run(iso, firmware):
             cal = capture("calendar")
             at = ((h-54-290)*w+w-282)*3
             assert cal[at:at+3] == bytes.fromhex("10213c")
-            monitor("quit")
-            if vm.wait(timeout=5):
-                raise RuntimeError("QEMU exit")
+            press("esc")
+            keys("5")
+            expect("desktop: open Ayarlar")
+            click(ax+212, ay+105)
+            click(ax+395, ay+182)
+            click(ax+286, ay+239)
+            expect("desktop: keymap tr")
+            poweroff()
         finally:
             if vm.poll() is None:
                 vm.kill()
                 vm.wait()
-    print(f"{firmware} PASS", flush=True)
+    print(f"{firmware} {phase} PASS", flush=True)
 
 
 if __name__ == "__main__":
@@ -242,5 +325,33 @@ if __name__ == "__main__":
     args = p.parse_args()
     if os.geteuid() == 0 or args.iso.is_symlink() or not args.iso.is_file():
         p.error("unprivileged user and regular ISO file required")
+    iso = args.iso.resolve()
+    seed = iso.parent / "REaOS-home.img"
+    if not seed.is_file() or seed.is_symlink():
+        p.error("fresh REaOS-home.img required")
+
+    def digest(path):
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").digest()
+
+    original = digest(seed)
     for mode in ("bios", "uefi"):
-        run(args.iso.resolve(), mode)
+        with tempfile.TemporaryDirectory(prefix="volume-", dir=iso.parent) as work:
+            disk = Path(work) / "home.img"
+            shutil.copyfile(seed, disk)
+            run(iso, mode, "write", disk)
+            assert digest(disk) != original
+            run(iso, mode, "restore", disk)
+            subprocess.run(["/usr/sbin/e2fsck", "-fn", str(disk)], check=True)
+    run(iso, "bios", "ram")
+    for phase in ("foreign", "invalid"):
+        with tempfile.TemporaryDirectory(prefix="reject-", dir=iso.parent) as work:
+            disk = Path(work) / "home.img"
+            shutil.copyfile(seed, disk)
+            if phase == "invalid":
+                with disk.open("r+b") as f:
+                    f.write(b"invalid")
+            before = digest(disk)
+            run(iso, "bios", phase, disk)
+            assert digest(disk) == before, "rejected disk changed"
+    assert digest(seed) == original, "seed changed"

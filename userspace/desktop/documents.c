@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -19,7 +20,9 @@ static struct entry {
     long long size;
 } files[MAX_FILES];
 static int items, selected, top, rows;
-static bool truncated;
+static bool truncated, renaming;
+static char new_name[64], clipboard[LIMIT+1], copy_name[256];
+static int copied=-1;
 
 static char document[LIMIT+1], path[1024]=NOTE;
 static bool edited, readonly, naming;
@@ -40,9 +43,12 @@ static void browse(const char *dir)
     if (dir!=folder) snprintf(folder,sizeof folder,"%s",dir);
     struct dirent *e;
     items=selected=top=0;
+    renaming=false;
     truncated=false;
     while ((e=readdir(d))) {
         if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
+        if (!strcmp(folder,"/root") && (!strcmp(e->d_name,".reaos-desktop") ||
+            !strcmp(e->d_name,"lost+found"))) continue;
         if (items==MAX_FILES) { truncated=true; break; }
         struct entry *f=&files[items++];
         snprintf(f->name,sizeof f->name,"%s",e->d_name);
@@ -55,6 +61,12 @@ static void browse(const char *dir)
     }
     closedir(d);
     qsort(files,items,sizeof *files,compare);
+}
+
+void browse_home(void)
+{
+    launch(FILES);
+    browse("/root");
 }
 
 static void parent(void)
@@ -82,6 +94,7 @@ static void create_folder(void)
         snprintf(tmp,sizeof tmp,"%s/Klasor-%d",folder,n);
         if (mkdir(tmp,0755)==0) {
             browse(folder);
+            if (on_disk(folder) && !sync_home()) { toast("Klasör diske yazılamadı"); return; }
             toast("Klasör oluşturuldu");
             puts("desktop: mkdir ok");
             fflush(stdout);
@@ -95,20 +108,13 @@ static void create_folder(void)
 bool save_notes(void)
 {
     if (readonly || !edited) return true;
-    char tmp[1080];
-    snprintf(tmp,sizeof tmp,"%s.XXXXXX",path);
-    int fd=mkstemp(tmp);
-    if (fd>=0) {
-        bool ok=write(fd,document,length)==length;
-        if (close(fd)==0 && ok && rename(tmp,path)==0) {
-            edited=false;
-            if (windows[FILES].open) browse(folder);
-            toast("Not bu oturum için kaydedildi");
-            printf("desktop: saved %d bytes\n",length);
-            fflush(stdout);
-            return true;
-        }
-        unlink(tmp);
+    if (store_file(path,document,length)) {
+        edited=false;
+        if (windows[FILES].open) browse(folder);
+        toast(on_disk(path) ? "Not Ev diskine kaydedildi" : "Not geçici belleğe kaydedildi");
+        printf("desktop: saved %d bytes\n",length);
+        fflush(stdout);
+        return true;
     }
     toast("Not kaydedilemedi. Pencere açık kaldı.");
     return false;
@@ -163,6 +169,7 @@ static void new_note(void)
         return;
     }
     close(fd);
+    if (on_disk(full) && !sync_home()) toast("Dosya diske yazılamadı");
     load(full);
     if (windows[FILES].open) browse(folder);
     puts("desktop: new note");
@@ -188,6 +195,112 @@ static void activate(void)
     }
 }
 
+static bool text_entry(const char *name)
+{
+    const char *ext=strrchr(name,'.');
+    return ext && !strcmp(ext,".txt");
+}
+
+static void select_entry(const char *name)
+{
+    browse(folder);
+    for (int i=0; i<items; i++)
+        if (!strcmp(name,files[i].name)) {
+            selected=i;
+            top=max(0,i-rows+1);
+            return;
+        }
+}
+
+static void rename_entry(void)
+{
+    if (!items || !personal(folder)) { toast("Önce kişisel bir öğe seçin"); return; }
+    struct entry *item=&files[selected];
+    bool directory=S_ISDIR(item->mode);
+    if (!directory && (!S_ISREG(item->mode) || !text_entry(item->name))) {
+        toast("Yalnızca klasörler ve metinler yeniden adlandırılabilir"); return;
+    }
+    char old[1024], target[1024], component[80];
+    snprintf(old,sizeof old,"%s/%s",folder,item->name);
+    if (!strcmp(old,"/root/Baslangic.txt")) { toast("Başlangıç kılavuzu korunuyor"); return; }
+    size_t len=strlen(old);
+    if (windows[NOTES].open && !strncmp(path,old,len) && (!path[len] || path[len]=='/')) {
+        toast("Önce açık notu kapatın"); return;
+    }
+    if (!renaming) {
+        renaming=true;
+        new_name[0]=0;
+        return;
+    }
+    if (!new_name[0] || new_name[0]==' ' || new_name[0]=='.') {
+        toast("Geçerli bir ad girin"); return;
+    }
+    snprintf(component,sizeof component,"%s%s",new_name,directory || text_entry(new_name)?"":".txt");
+    snprintf(target,sizeof target,"%s/%s",folder,component);
+    /* Never replace an existing entry, even if the list changed while editing. */
+    if (syscall(SYS_renameat2,AT_FDCWD,old,AT_FDCWD,target,1 /* RENAME_NOREPLACE */)) {
+        toast(errno==EEXIST?"Bu ad kullanılıyor":"Yeniden adlandırılamadı");
+        return;
+    }
+    select_entry(component);
+    if (on_disk(folder) && !sync_home()) { toast("Ad diske yazılamadı"); return; }
+    puts("desktop: renamed");
+    fflush(stdout);
+}
+
+static void copy_entry(void)
+{
+    if (!items || !personal(folder) || !S_ISREG(files[selected].mode) ||
+        !text_entry(files[selected].name)) {
+        toast("Ev veya Geçici klasöründen bir metin seçin"); return;
+    }
+    char file[1024];
+    snprintf(file,sizeof file,"%s/%s",folder,files[selected].name);
+    if (windows[NOTES].open && !strcmp(path,file) && !save_notes()) return;
+    int fd=open(file,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) { toast("Dosya okunamadı"); return; }
+    int n=0;
+    while (n<=LIMIT) {
+        int rc=read(fd,clipboard+n,sizeof clipboard-n);
+        if (rc<0) { n=-1; break; }
+        if (!rc) break;
+        n+=rc;
+    }
+    close(fd);
+    if (n<0 || n>LIMIT || memchr(clipboard,0,n)) {
+        copied=-1;
+        toast("Yalnızca 16 KiB'a kadar metinler kopyalanır");
+        return;
+    }
+    copied=n;
+    snprintf(copy_name,sizeof copy_name,"%s",strrchr(file,'/')+1);
+    toast("Metin dosyası kopyalandı");
+}
+
+static void paste_entry(void)
+{
+    if (!personal(folder) || copied<0) { toast("Kişisel bir klasör ve kopyalanmış metin gerekli"); return; }
+    char file[1024], target[256];
+    for (int i=0; i<1000; i++) {
+        int n=i ? snprintf(target,sizeof target,"Kopya-%d-%s",i,copy_name) :
+                  snprintf(target,sizeof target,"%s",copy_name);
+        if (n<0 || n>=(int)sizeof target) { toast("Ad çok uzun"); return; }
+        snprintf(file,sizeof file,"%s/%s",folder,target);
+        int fd=open(file,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        if (fd<0 && errno==EEXIST) continue;
+        if (fd<0) break;
+        bool ok=write(fd,clipboard,copied)==copied && (!on_disk(file) || !fsync(fd));
+        if (close(fd) || !ok) { unlink(file); break; }
+        select_entry(target);
+        if (on_disk(folder) && !sync_home()) { toast("Kopya diske yazılamadı"); return; }
+        toast("Kopya oluşturuldu");
+        puts("desktop: pasted");
+        fflush(stdout);
+        return;
+    }
+    toast("Dosya kopyalanamadı");
+}
+
 static void draw_files(Box b)
 {
     const char *labels[]={"Ev","Kök","Programlar","Ayar dosyaları","Geçici"};
@@ -199,6 +312,11 @@ static void draw_files(Box b)
         if (!strcmp(folder,locations[i]) || hover(item)) roundbox(item,7,ICE,255);
         text(item.x+11,item.y+10,SMALL,!strcmp(folder,locations[i]) ? BLUE : INK,labels[i]);
         hit(item,LOCATION,i);
+    }
+    if (b.h>=347 && personal(folder)) {
+        button((Box){b.x+7,bottom-105,112,29},"Ad değiştir",RENAME_FILE,0,false);
+        button((Box){b.x+7,bottom-72,112,29},"Kopyala",COPY_FILE,0,false);
+        button((Box){b.x+7,bottom-39,112,29},"Yapıştır",PASTE_FILE,0,copied>=0);
     }
     button((Box){left,b.y+9,60,32},"Üst",LOCATION,-1,false);
     limited(left+71,b.y+16,BOLD,INK,folder,right-left-198);
@@ -214,7 +332,12 @@ static void draw_files(Box b)
         bool directory=S_ISDIR(f->mode), program=S_ISREG(f->mode) && (f->mode&0111);
         if (i==selected || hover(row)) roundbox(row,6,i==selected ? ICE : PAPER,255);
         icon(directory ? FILES : program ? TERM : NOTES,row.x+6,row.y+4,24);
-        limited(row.x+38,row.y+7,NORMAL,INK,f->name,row.w-136);
+        if (renaming && i==selected) {
+            char label[88];
+            snprintf(label,sizeof label,"%s_",new_name);
+            roundbox((Box){row.x+32,row.y+2,row.w-122,28},5,WHITE,255);
+            limited(row.x+38,row.y+7,NORMAL,BLUE,label,row.w-136);
+        } else limited(row.x+38,row.y+7,NORMAL,INK,f->name,row.w-136);
         char info[32];
         snprintf(info,sizeof info,"%lld B",f->size);
         text(right-96,row.y+8,SMALL,DIM,directory?"Klasör":program?"Program":info);
@@ -222,7 +345,9 @@ static void draw_files(Box b)
     }
     if (!items) text(left+6,b.y+98,NORMAL,DIM,"Bu klasör boş");
     char status[64];
-    snprintf(status,sizeof status,"%d%s öğe",items,truncated ? "+" : "");
+    snprintf(status,sizeof status,"%d%s öğe   /   %s",items,truncated ? "+" : "",
+             on_disk(folder)?"Ev diski":personal(folder)?"Geçici":"Sistem");
+    if (renaming) strcpy(status,"Enter kaydeder, Esc iptal eder");
     text(left+5,bottom-25,SMALL,DIM,status);
     if (items>rows) {
         button((Box){right-157,bottom-33,64,27},"Önceki",SCROLL,-1,false);
@@ -301,7 +426,7 @@ static void draw_notes(Box b)
     hit((Box){b.x+17,b.y+59,cols*8,visible*19},TYPE,0);
     rect((Box){b.x,bottom-32,b.w,32},PAPER);
     text(b.x+16,bottom-24,SMALL,DIM,readonly?"Salt okunur":
-         edited?"Değiştirildi   /   Ctrl+S ile kaydet":"Canlı oturum   /   RAM");
+         edited?"Değiştirildi   /   Ctrl+S ile kaydet":on_disk(path)?"Kalıcı   /   Ev diski":"Geçici   /   RAM");
     char status[64];
     snprintf(status,sizeof status,"Satır %d   Sütun %d",cy+1,cx+1);
     text(b.x+b.w-163,bottom-24,SMALL,DIM,status);
@@ -324,8 +449,11 @@ void doc_click(Hit item, bool twice)
     int a=item.arg;
     switch (item.action) {
     case LOCATION: if (a<0) parent(); else browse(locations[a]); break;
-    case ENTRY: if (a<items) { selected=a; if (twice) activate(); } break;
-    case SCROLL: top=clamp(top+a*rows,0,max(0,items-rows)); selected=top; break;
+    case RENAME_FILE: rename_entry(); break;
+    case COPY_FILE: copy_entry(); break;
+    case PASTE_FILE: paste_entry(); break;
+    case ENTRY: if (a<items) { renaming=false; selected=a; if (twice) activate(); } break;
+    case SCROLL: renaming=false; top=clamp(top+a*rows,0,max(0,items-rows)); selected=top; break;
     case CREATE: create_folder(); break;
     case SAVE: save_notes(); break;
     case TYPE:
@@ -342,7 +470,23 @@ void doc_click(Hit item, bool twice)
 void doc_key(int id, int code)
 {
     if (id==FILES) {
-        if (code=='\n') activate();
+        if (renaming) {
+            int n=strlen(new_name);
+            if (code==27) renaming=false;
+            else if (code=='\n') rename_entry();
+            else if (code=='\b' && n) {
+                do n--; while (n && (new_name[n]&0xc0)==0x80);
+                new_name[n]=0;
+            } else if (n<50 && code>=32 && code<=255 && code!='/' && code!='\\') {
+                new_name[n]=code;
+                new_name[n+1]=0;
+            }
+            return;
+        }
+        if (code==F2) rename_entry();
+        else if (code==3) copy_entry();
+        else if (code==22) paste_entry();
+        else if (code=='\n') activate();
         else if (code=='\b') parent();
         else if (items) {
             int delta=(code==UP?-1:code==DOWN?1:code==PGUP?-rows:code==PGDOWN?rows:0);

@@ -11,7 +11,7 @@
  * "return 0", so no panic or lock report ever named a function, 12-20), and
  * from another file it can only be read (the declarations: kernel/ksyms.h). */
 
-__attribute__((weak)) const char reaos_version[]   = "0.0.2";
+__attribute__((weak)) const char reaos_version[]   = "0.0.3";
 __attribute__((weak)) const char reaos_gitrev[]    = "unknown";
 __attribute__((weak)) const char reaos_builddate[] = "?";
 __attribute__((weak)) const char reaos_arch[]      = "?";

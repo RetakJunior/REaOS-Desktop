@@ -15,6 +15,8 @@
 #include <signal.h>
 #include <time.h>
 
+#include "live_home.h"
+
 #define TIOCSPGRP 0x5410
 
 /* switch_root: if the auto-mounted disk at /mnt carries a full rootfs and we
@@ -114,7 +116,8 @@ static void on_sigpwr(int sig)
 int main(void)
 {
     if (getpid() != 1) return 1;  /* init runs only as PID 1 */
-    maybe_switch_root();   /* may not return (re-execs from the disk root) */
+    int live = access("/etc/reaos-live", F_OK) == 0;
+    if (!live) maybe_switch_root();   /* may not return (re-execs from the disk root) */
     /* the machine's name, as a distribution's init sets it (the kernel says
      * "(none)", as Linux): the try image is reaos-try, the test image reaos */
     {
@@ -133,7 +136,8 @@ int main(void)
     dup2(0, 1);
     dup2(0, 2);
 
-    mount_all();   /* process /etc/fstab */
+    int persistent = live && mount_live_home();
+    if (!live) mount_all();   /* process /etc/fstab */
 
     char *envp[] = { "PATH=/bin:/mnt/usr/bin:/mnt/bin", "HOME=/root", "PWD=/", "TERM=vt100", NULL };
 
@@ -173,13 +177,14 @@ int main(void)
                            "HOME=/root", "PWD=/", "TERM=vt100",
                            /* the image's CPython keeps its library in one zip (as the suite runs it) */
                            "PYTHONHOME=/usr", "PYTHONPATH=/usr/lib/python312.zip", NULL };
-    if (access("/etc/reaos-live", F_OK) == 0) {
-        puts("\nREaOS | Canlı oturum   /   x86_64");
+    if (live) {
+        printf("\nREaOS home: %s\n", persistent ? "persistent" : "ram");
         puts("  desktop        Ana ekran");
         puts("  uname -a       Sistem bilgisi");
         puts("  ls /bin        Programlar");
         puts("  cat /etc/os-release");
-        puts("  Bu oturum RAM üzerinde çalışır.\n");
+        puts(persistent ? "  Ev klasörü sanal diskte.\n" : "  Bu oturum RAM üzerinde çalışır.\n");
+        fflush(stdout);
     } else {
         /* only what this image has: a demo built without the Arch tree has no pacman */
         char hello[640];

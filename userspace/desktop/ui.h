@@ -14,10 +14,11 @@ enum { INK=0x172844, DIM=0x516883, PAPER=0xF4F8FC, WHITE=0xFFFFFF,
 enum Action {
     NOTHING, SURFACE, SHORTCUT, START, SEARCH, PIN, LAUNCH, SHOW_ALL, TO_SHELL, CALENDAR,
     MOVE, MINIMIZE, MAXIMIZE, CLOSE, RESIZE,
-    LOCATION, ENTRY, SCROLL, CREATE, SAVE, TYPE, DIGIT, BACKDROP, SHOW_ICONS, KEYMAP, PROCESSES
+    LOCATION, ENTRY, SCROLL, CREATE, SAVE, TYPE, DIGIT, BACKDROP, SHOW_ICONS, KEYMAP, PROCESSES,
+    STORAGE, BROWSE_HOME, FLUSH_HOME, POWER, CONFIRM_POWER, RENAME_FILE, COPY_FILE, PASTE_FILE
 };
 enum {
-    UP=256, DOWN, LEFT, RIGHT, HOME, END, DEL, PGUP, PGDOWN, MENU, SWITCH, QUIT
+    UP=256, DOWN, LEFT, RIGHT, HOME, END, DEL, PGUP, PGDOWN, MENU, SWITCH, QUIT, F2
 };
 typedef struct { int x, y, w, h; } Box;
 typedef struct { Box box, restore; bool open, hidden, full; } Window;
@@ -80,3 +81,15 @@ void doc_open(int id);
 void doc_draw(int id, Box box);
 void doc_click(Hit item, bool twice);
 void doc_key(int id, int code);
+
+extern bool persistent;
+extern int layout;
+bool on_disk(const char *path);
+bool sync_home(void);
+bool store_file(const char *name, const char *data, size_t len);
+bool change_layout(int desired);
+void load_preferences(void);
+void save_preferences(void);
+void draw_storage(Box b);
+void open_storage(void);
+void browse_home(void);

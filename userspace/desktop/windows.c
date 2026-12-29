@@ -3,6 +3,9 @@
 #include "ui.h"
 #include <strings.h>
 #include <time.h>
+#include <sys/utsname.h>
+#include <signal.h>
+#include <unistd.h>
 
 const char *const names[APPS] = {
     "Dosyalar", "Terminal", "Not Defteri", "Hesap Makinesi", "Ayarlar", "Sistem"
@@ -13,7 +16,7 @@ static int stack[APPS], count, selected=-1;
 static int layer=-1, nhits;
 static Hit hits[1024];
 static bool active=true;
-static enum { NONE, LAUNCHER, CONTEXT, DATE } popup;
+static enum { NONE, LAUNCHER, CONTEXT, DATE, SHUTDOWN } popup;
 static int menu_x, menu_y, pick;
 static char search[32], message[128];
 static long long hide_message;
@@ -222,8 +225,11 @@ static void taskbar(void)
         }
     }
     if (width>=780) {
-        roundbox((Box){width-245,y+23,8,8},4,MINT,255);
-        text(width-228,y+19,SMALL,0xD9EBFD,"Canlı oturum");
+        Box disk={width-272,y+9,136,36};
+        roundbox(disk,10,hover(disk) ? 0x335980 : 0x213854,255);
+        roundbox((Box){disk.x+14,y+23,9,9},4,persistent ? MINT : 0xFFD479,255);
+        text(disk.x+30,y+19,SMALL,WHITE,persistent ? "Kalıcı disk" : "Geçici oturum");
+        hit(disk,STORAGE,1);
     }
     char s[32];
     Box clock={width-124,y+4,104,46};
@@ -267,11 +273,15 @@ static void launcher(void)
     }
     if (!row) text(b.x+24,b.y+116,NORMAL,WHITE,"Sonuç bulunamadı");
     rect((Box){b.x+16,b.y+336,b.w-32,1},0x3A5373);
-    Box exit={b.x+12,b.y+342,b.w-24,34};
+    Box exit={b.x+12,b.y+342,172,34};
     if (hover(exit)) roundbox(exit,7,0x294C70,255);
     text(exit.x+12,exit.y+8,NORMAL,WHITE,"Konsola dön");
-    text(exit.x+244,exit.y+9,SMALL,MINT,"F12");
+    text(exit.x+128,exit.y+9,SMALL,MINT,"F12");
     hit(exit,TO_SHELL,0);
+    Box power={b.x+199,b.y+342,103,34};
+    roundbox(power,8,hover(power)?0xA93854:0x374561,255);
+    center(power,NORMAL,WHITE,"Kapat");
+    hit(power,POWER,0);
 }
 
 static void calendar(void)
@@ -300,6 +310,32 @@ static void calendar(void)
     }
 }
 
+static void power_dialog(void)
+{
+    Box b={(width-426)/2,(height-BAR-188)/2,426,188};
+    roundbox((Box){0,0,width,height},0,0x06142C,85);
+    hit((Box){0,0,width,height},NOTHING,0);
+    shadow(b);
+    roundbox(b,13,WHITE,255);
+    icon(ORCHID,b.x+22,b.y+20,32);
+    text(b.x+70,b.y+22,LARGE,INK,"REaOS kapatılsın mı?");
+    text(b.x+24,b.y+70,NORMAL,INK,persistent ? "Notlar kaydedilecek ve Ev diski eşitlenecek." :
+         "Bu geçici oturumdaki dosyalar silinecek.");
+    text(b.x+24,b.y+94,SMALL,DIM,"Açık uygulamalar ve terminal oturumu kapanacak.");
+    button((Box){b.x+142,b.y+132,122,36},"Vazgeç",NOTHING,0,false);
+    button((Box){b.x+277,b.y+132,124,36},"Kapat",CONFIRM_POWER,0,true);
+}
+
+static void power_off(void)
+{
+    if (!save_notes()) return;
+    if (!sync_home()) { toast("Disk eşitlenemedi. Kapatma iptal edildi."); return; }
+    /* Only the live guest init handles this request. */
+    struct utsname u;
+    if (uname(&u) || strcmp(u.sysname,"REaOS") || access("/etc/reaos-live",F_OK) ||
+        kill(1,SIGUSR2)) toast("REaOS kapatma isteği reddedildi");
+}
+
 void render(void)
 {
     time_t t=time(NULL);
@@ -312,6 +348,7 @@ void render(void)
     if (popup) hit((Box){0,0,width,height-BAR},NOTHING,0);
     if (popup==LAUNCHER) launcher();
     if (popup==DATE) calendar();
+    if (popup==SHUTDOWN) power_dialog();
     if (popup==CONTEXT) {
         Box b={menu_x,menu_y,198,132};
         shadow(b);
@@ -369,6 +406,9 @@ static void click(Hit item)
     selected=-1;
     switch (item.action) {
     case START: toggle_menu(); break;
+    case STORAGE: if (id<0) open_storage(); else app_click(item,twice); break;
+    case POWER: popup=SHUTDOWN; trace("power dialog",-1); break;
+    case CONFIRM_POWER: power_off(); break;
     case CALENDAR: popup=popup==DATE ? NONE : DATE; break;
     case SHOW_ALL: show_all(); break;
     case TO_SHELL: leave(); break;
@@ -430,10 +470,14 @@ void key_event(int code)
 {
     dirty=true;
     int id=front();
+    if (popup==SHUTDOWN) {
+        if (code==27) popup=NONE;
+        return;
+    }
     if (code==17) { leave(); return; }
     if (code==MENU) { toggle_menu(); return; }
     if (code==27) {
-        if (!popup && id==NOTES) doc_key(NOTES,code);
+        if (!popup && (id==NOTES || id==FILES)) doc_key(id,code);
         popup=NONE;
         selected=-1;
         return;

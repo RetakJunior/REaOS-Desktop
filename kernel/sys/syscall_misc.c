@@ -28,7 +28,7 @@ static long fstype_to_magic(const char *fs)
 	if (!fs) return 0x858458f6;
 	if (!strcmp(fs, "proc"))     return 0x9fa0;
 	if (!strcmp(fs, "sysfs"))    return 0x62656572;
-	if (!strcmp(fs, "ext2") || !strcmp(fs, "ext4")) return 0xEF53;
+	if (!strcmp(fs, "ext2") || !strcmp(fs, "ext3") || !strcmp(fs, "ext4")) return 0xEF53;
 	if (!strcmp(fs, "vfat") || !strcmp(fs, "fat"))  return 0x4d44;
 	if (!strcmp(fs, "iso9660"))  return 0x9660;
 	if (!strcmp(fs, "exfat"))    return 0x2011BAB0;

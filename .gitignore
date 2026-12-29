@@ -22,3 +22,6 @@ userspace/echo_server
 /out/
 __pycache__/
 *.py[cod]
+
+# Local REaOS home volume (never commit personal files)
+REaOS-home.img
