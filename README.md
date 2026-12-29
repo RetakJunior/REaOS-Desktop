@@ -1,20 +1,31 @@
 # REaOS Desktop
 
-**v0.0.2 · x86_64 · Deneysel canlı sistem**
+**v0.0.3 · x86_64 · Deneysel canlı sistem**
 
 REaOS, sağlanan [Ranix C çekirdeğinin](https://github.com/RasifoX/ranix/tree/b0e0d1de55d52700e36ef1e9cfa2336eb9b373cc) geliştirilmiş bir türevidir. Ana sistem doğrudan bu ağacın çekirdeğini, sürücülerini, ELF yükleyicisini, init sürecini ve kabuğunu kullanır. Eski [Rust prototipi](archive/rust-desktop/) yalnızca arşivde tutulur.
 
-![REaOS 0.0.2 masaüstü, QEMU ekran görüntüsü](docs/results/desktop.png)
+![REaOS 0.0.3 masaüstü, QEMU ekran görüntüsü](docs/results/desktop.png)
 
-## İlk açılış
+## Kalıcı masaüstünü açma
 
-Canlı ISO'yu x86_64 sanal makinede DVD olarak açın. İki sanal işlemci, 1 GiB RAM ve standart VGA yeterli. Fiziksel disk, USB, ağ veya paylaşımlı klasör bağlamayın. Sistem RAM'de çalışır. **Sanal makineyi kapattığınızda dosyalar ve ayarlar silinir.**
+Daha önce doğrulanmış bir v0.0.3 derlemesi varsa proje kökünde şu komutu çalıştırın.
+
+```bash
+python3 scripts/run-desktop.py
+```
+
+İlk derleme için [gereksinimleri](docs/BUILDING.md) hazırlayıp `bash scripts/live-check.sh` çalıştırın. Başlatıcı, doğrulanan son ISO'yu ve ayrı bir **128 MiB sanal Ev diski** kullanır. İlk açılışta kişisel diski `out/REaOS-home.img` olarak oluşturur. Yeni derlemelerde aynı dosyayı kullanır. Yedek alırken REaOS'u önce Harıbülbül menüsünden **Kapat** ile kapatın.
+
+- Görev çubuğunda **Kalıcı disk** görünüyorsa Ev klasöründeki notlar ve klasörler, arka plan, simge görünürlüğü ve klavye düzeni korunur. Göstergeye tıklayarak boş alanı görebilirsiniz.
+- Yalnızca ISO'yu açarsanız **Geçici oturum** başlar. Bu durumda kapanışta tüm değişiklikler kaybolur. `/tmp` her iki durumda da geçicidir.
+
+Başlatıcı iki sanal işlemci, 1 GiB RAM ve standart VGA ile QEMU kullanır. Konuğa fiziksel disk, USB, ağ veya ana makine klasörü bağlamayın. [Depolama ve yedekleme](docs/STORAGE.md)
 
 Uygulama açmak için soldaki simgeye çift tıklayın veya görev çubuğundaki simgeye bir kez tıklayın. Sol alttaki Harıbülbül düğmesi uygulama menüsünü açar. Masaüstüne sağ tıklayıp **Kişiselleştir** ile duvar kâğıdını ve klavye düzenini değiştirebilirsiniz.
 
 | Uygulama | Deneyin |
 |---|---|
-| Dosyalar | Ev klasöründe `Baslangic.txt` dosyasını veya Programlar altında `uname` programını çift tıklayın. |
+| Dosyalar | F2 ile ad değiştirin. Bir metni Ctrl+C ve Ctrl+V ile başka bir klasöre kopyalayın. |
 | Terminal | `uname -a`, `ls /bin`, `cat /etc/os-release` ve `help` komutlarını çalıştırın. |
 | Not Defteri | Bir not yazın ve Ctrl+S ile kaydedin. Terminalde `cat /root/Not.txt` ile okuyun. |
 | Hesap Makinesi | Dört işlemi tuşlarla veya fareyle yapın. |
@@ -25,7 +36,7 @@ Uygulama açmak için soldaki simgeye çift tıklayın veya görev çubuğundaki
 
 ## Derleme ve test
 
-Linux üzerinde `bash scripts/live-check.sh` çevrimdışı derlemeyi ve iki açılış testini ayrı Bubblewrap ortamlarında çalıştırır. ISO, ELF, SHA-256 listesi, ekran görüntüleri ve seri günlükler yeni bir `out/live-*` dizinine yazılır. [Gereksinimler ve komutlar](docs/BUILDING.md)
+Linux üzerinde `bash scripts/live-check.sh` çevrimdışı derlemeyi ve iki açılış testini ayrı Bubblewrap ortamlarında çalıştırır. ISO, boş Ev imajı, ELF, SHA-256 listesi, ekran görüntüleri ve seri günlükler yeni bir `out/live-*` dizinine yazılır. [Gereksinimler ve komutlar](docs/BUILDING.md)
 
 [Çekirdek](kernel/main.c), [açılış](kernel/tty/splash.c), [init](userspace/init.c), [masaüstü](userspace/desktop.c), [pencere yöneticisi](userspace/desktop/windows.c) ve [kabuk](userspace/sh.c) aynı kaynak ağacında bulunur. Harıbülbül ve ilk duvar kâğıdı için [görsel kaynaklarına](branding/BRAND.md) bakın.
 

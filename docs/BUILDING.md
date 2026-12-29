@@ -1,10 +1,12 @@
 # REaOS canlı sürümü
 
-Tercih edilen yol proje kökünden `bash scripts/live-check.sh` komutudur. Yönetici izni istemez. Çevrimdışı derlemede kaynak ağacı salt okunur, çalışma alanı geçici ve yazılabilir çıktılar yalnızca yeni bir dizindedir. QEMU TCG iki çekirdek ve 1 GiB RAM kullanır. Sanal DVD dışında disk bağlanmaz. BIOS ve UEFI testlerinde ekran görüntüleri ve seri günlük kaydedilir.
+Tercih edilen yol proje kökünden `bash scripts/live-check.sh` komutudur. Yönetici izni istemez. Çevrimdışı derlemede kaynak ağacı salt okunur, çalışma alanı geçici ve yazılabilir çıktılar yalnızca yeni bir dizindedir. QEMU TCG iki çekirdek ve 1 GiB RAM kullanır. Sanal DVD ve yalnızca test için oluşturulan imaj kopyaları kullanılır. Kişisel Ev diski testlere bağlanmaz. BIOS ve UEFI testlerinde ekran görüntüleri ve seri günlük kaydedilir.
 
-Gereksinimler Linux x86_64, Bubblewrap, Bash, GNU Make, mawk, Clang, ld.lld, llvm-nm, musl-gcc, CPIO, GRUB i386-pc ve x86_64-efi modülleri, grub-mkrescue, mtools, xorriso, Python 3, Pillow (FreeType ve JPEG desteği), DejaVu Sans (fonts-dejavu-core), QEMU x86, SeaBIOS ve OVMF 4M. Betik Debian/Ubuntu dizin düzenini kullanır. İsteğe bağlı `REAOS_TOOLCHAIN` salt okunur bir dizindir. Bu durumda LLVM 21, musl başlıkları, statik kitaplık, QEMU, SeaBIOS, OVMF ve xorriso bu dizinin usr altından okunur.
+Gereksinimler Linux x86_64, Bubblewrap, Bash, GNU Make, mawk, Clang, ld.lld, llvm-nm, musl-gcc, CPIO, GRUB i386-pc ve x86_64-efi modülleri, grub-mkrescue, mtools, xorriso, e2fsprogs (mke2fs ve e2fsck), Python 3.11 veya üstü, Pillow (FreeType ve JPEG desteği), DejaVu Sans (fonts-dejavu-core), QEMU x86 (pencereli kullanım için SDL modülü), SeaBIOS ve OVMF 4M. Betik Debian/Ubuntu dizin düzenini kullanır. İsteğe bağlı `REAOS_TOOLCHAIN` salt okunur bir dizindir. Bu durumda LLVM 21, musl başlıkları, statik kitaplık, QEMU, SeaBIOS, OVMF ve xorriso bu dizinin usr altından okunur.
 
-Yalnızca ayrı bir derleme ortamında `make ARCH=x86_64 live` ile aynı çekirdeği ve programları paketleyebilirsiniz. Bu hedef dağıtım paketleri indirmez. `build/REaOS.iso` ve `build/reaos.elf` üretir. Klasik `iso` ve `test` hedefleri farklı, kapsamlı ve ağ gerektiren laboratuvar işlemleridir.
+Başarılı bir testten sonra `python3 scripts/run-desktop.py` son doğrulanmış sürümü açar. Belirli bir sürümü seçmek için çıktıda görünen `out/live-...` dizinini argüman olarak verin. `--check` seçeneği SDL'yi görünmez ekranla ve yeni bir disk kopyasıyla sınar. Depolama ve yedekleme için [Ev diski kılavuzuna](STORAGE.md) bakın. `out/toolchain` varsa başlatıcı bunu kendiliğinden algılar. Derlemeye bu dizini vermek için `REAOS_TOOLCHAIN="$PWD/out/toolchain" bash scripts/live-check.sh` kullanın.
+
+Yalnızca ayrı bir derleme ortamında `make ARCH=x86_64 live` ile aynı çekirdeği ve programları paketleyebilirsiniz. Bu hedef dağıtım paketleri indirmez. `build/REaOS.iso`, `build/reaos.elf` ve yoksa `build/REaOS-home.img` üretir. Klasik `iso` ve `test` hedefleri farklı, kapsamlı ve ağ gerektiren laboratuvar işlemleridir.
 
 Aşağıdaki eski kaynak yönergeleri farklı geliştirme ortamları içindir. Ana makinede kurulum, disk oluşturma veya GRUB değişikliği yapmayın.
 
