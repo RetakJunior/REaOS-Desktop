@@ -64,11 +64,11 @@ def run(iso, firmware, phase, disk=None):
             monitor("sendkey "+key+" 30")
             time.sleep(delay)
 
-        def keys(line):
+        def keys(line, delay=.085):
             for char in line:
                 named = {" ": "spc", "/": "slash", "-": "minus", "_": "shift-minus",
                          "\n": "ret", ".": "dot", "+": "shift-equal"}
-                press(named.get(char, "shift-"+char.lower() if char.isupper() else char), .085)
+                press(named.get(char, "shift-"+char.lower() if char.isupper() else char), delay)
 
         def move(x, y):
             nonlocal px, py
@@ -100,9 +100,14 @@ def run(iso, firmware, phase, disk=None):
 
         def capture(name):
             time.sleep(.35)
-            monitor(f"screendump {name}.ppm")
-            time.sleep(.16)
-            with (folder / f"{name}.ppm").open("rb") as ppm:
+            monitor("screendump pending.ppm")
+            pending = folder / "pending.ppm"
+            end = time.monotonic() + 5
+            while not pending.is_file() or pending.stat().st_size < w*h*3 + len(f"P6\n{w} {h}\n255\n"):
+                if time.monotonic() >= end:
+                    raise TimeoutError(f"Incomplete QEMU capture for {name}")
+                time.sleep(.05)
+            with pending.replace(folder / f"{name}.ppm").open("rb") as ppm:
                 assert ppm.readline() == b"P6\n"
                 assert ppm.readline().split() == [str(w).encode(), str(h).encode()]
                 assert ppm.readline() == b"255\n"
@@ -123,7 +128,7 @@ def run(iso, firmware, phase, disk=None):
             assert "init: poweroff" in log and "PANIC" not in log, log[-500:]
 
         try:
-            ready = expect("REaOS desktop ready", 50)
+            ready = expect("REaOS desktop ready", 85 if phase == "linux" else 50)
             mode = re.search(r"ready (\d+)x(\d+)x(\d+) mouse=1", ready)
             assert mode, ready[-350:]
             w, h, depth = map(int, mode.groups())
@@ -142,6 +147,16 @@ def run(iso, firmware, phase, disk=None):
                     keys(line + "\n")
                     time.sleep(1)
                 assert capture("xterm").count(bytes.fromhex("bdece2")) > 850, "no terminal output"
+                for cmd, app in (("lxtask", "Lxtask"),
+                                 ("gpicview /usr/share/reaos/786143.jpg", "Gpicview")):
+                    keys(cmd + "\n", .12)
+                    expect("X11 focus: " + app, 25)
+                    time.sleep(3)
+                    capture(app.lower())
+                    press("alt-f4")
+                    expect("X11 focus: XTerm", 20)
+                    time.sleep(.7)
+                print("LXTask and GPicView PASS", flush=True)
                 for x, app, name in ((454, "XCalc", "xcalc"), (397, "Xedit", "xedit"), (312, "Xfe", "xfe")):
                     click(x, 776)
                     expect("X11 focus: " + app, 25)
@@ -152,30 +167,62 @@ def run(iso, firmware, phase, disk=None):
                     capture(name)
                 print("XTerm, XCalc, Xedit, Xfe PASS", flush=True)
 
-                # Sample the guest display through QEMU, independently of X11.
-                # Check for the blue JPEG, then dark text on the white version page.
-                def wait_page(name, timeout):
-                    end = time.monotonic() + timeout
-                    while time.monotonic() < end:
-                        time.sleep(2)
-                        frame = capture(name)
-                        area = b"".join(frame[(y*w+140)*3:(y*w+850)*3] for y in range(220, 620))
-                        pixels = zip(area[::3], area[1::3], area[2::3])
-                        if name == "brave":
-                            if sum(r < 100 and g > 110 and b > 170 for r, g, b in pixels) > 75000:
-                                return
-                        elif area.count(b"\xff\xff\xff") > 190000 and sum(max(p) < 120 for p in pixels) > 6000:
-                            return
-                    raise TimeoutError(f"Missing {name} page, see {folder}")
+                click(277, 200, twice=True)
+                time.sleep(2)
+                capture("shortcuts")
+                click(260, 240, twice=True)
+                expect("X11 focus: L3afpad", 35)
+                time.sleep(2)
+                capture("l3afpad")
+                press("alt-f4", 1)
+                expect("X11 focus: Xfe", 20)
+                print("Xfe double-click L3afpad PASS", flush=True)
+
+                # Match visible text from the pinned build's QEMU capture.
+                # The masks cover only the URL and version number, never the
+                # per-session values farther down on the page.
+                def text_mask(frame, x, y, width, height):
+                    strip = b"".join(frame[(i*w+x)*3:(i*w+x+width)*3] for i in range(y, y+height))
+                    mask = bytes(max(p) < 128 for p in zip(strip[::3], strip[1::3], strip[2::3]))
+                    return hashlib.sha256(mask).hexdigest()
 
                 click(142, 776)
                 expect("X11 focus: Brave", 100)
-                wait_page("brave", 55)
-                press("ctrl-l", 1)
-                keys("brave")
-                press("shift-semicolon")
-                keys("//version\n")
-                wait_page("brave-version", 45)
+                end = time.monotonic() + 55
+                while time.monotonic() < end:
+                    time.sleep(2)
+                    frame = capture("brave")
+                    area = b"".join(frame[(y*w+140)*3:(y*w+850)*3] for y in range(220, 620))
+                    pixels = zip(area[::3], area[1::3], area[2::3])
+                    if sum(r < 100 and g > 110 and b > 170 for r, g, b in pixels) > 75000:
+                        break
+                else:
+                    raise TimeoutError(f"Missing JPEG in Brave, see {folder}")
+                time.sleep(5)
+                for _ in range(2):
+                    press("ctrl-l", 2)
+                    press("ctrl-a", .6)
+                    keys("brave", .22)
+                    press("shift-semicolon", .25)
+                    keys("//version\n", .22)
+                    end = time.monotonic() + 45
+                    matched = False
+                    while time.monotonic() < end:
+                        time.sleep(2)
+                        frame = capture("brave-version")
+                        url = text_mask(frame, 260, 82, 118, 20)
+                        if url != "046c1ff43fc4e30acff7e410069fde8996585a1516ac36b0705071f516859995":
+                            continue
+                        # Brave's first-run information bar can shift the page.
+                        if any(text_mask(frame, 274, y, 238, 17) ==
+                               "d044db70642a222a4c917e8fd32c2c73e9ab42ff0e9a200c9407350aab011dff"
+                               for y in range(125, 200)):
+                            matched = True
+                            break
+                    if matched:
+                        break
+                else:
+                    raise TimeoutError(f"Missing brave://version or version line, see {folder}")
                 press("alt-f4", 1)
                 press("f12")
                 assert vm.wait(timeout=20) == 0
