@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 const char *const names[APPS] = {
-    "Dosyalar", "Terminal", "Not Defteri", "Hesap Makinesi", "Ayarlar", "Sistem"
+    "Dosyalar", "Terminal", "Not Defteri", "Hesap Makinesi", "Ayarlar", "Sistem", LINUX_TITLE
 };
 Window windows[APPS];
 bool show_icons=true;
@@ -68,8 +68,8 @@ static void focus(int id)
 
 static Box initial(int id)
 {
-    int w=min(width-32, (int[]){640,720,540,320,478,484}[id]);
-    int h=min(height-BAR-24, (int[]){415,370,366,414,330,338}[id]);
+    int w=min(width-32, (int[]){640,720,540,320,478,484,660}[id]);
+    int h=min(height-BAR-24, (int[]){415,370,366,414,330,338,488}[id]);
     int offset=(id%3-1)*min(width/10,105);
     int x=clamp((width-w)/2+offset,16,width-w-16);
     int y=clamp((height-BAR-h)/2+(id%3-1)*28,12,height-BAR-h-12);
@@ -264,7 +264,7 @@ static void launcher(void)
     int row=0;
     for (int i=0; i<APPS; i++) {
         if (!match(i)) continue;
-        Box a={b.x+12,b.y+96+row++*39,b.w-24,38};
+        Box a={b.x+12,b.y+96+row++*34,b.w-24,33};
         if (hover(a)||pick==i) roundbox(a,7,0x294C70,255);
         icon(i,a.x+10,a.y+7,24);
         text(a.x+48,a.y+10,NORMAL,WHITE,names[i]);
@@ -451,7 +451,7 @@ void pointer_event(int buttons)
     } else if (drag>=0) {
         Box *b=&windows[drag].box;
         if (resizing) {
-            b->w=clamp(mx-dx,drag==CALC ? 288 : 450,width-b->x);
+            b->w=clamp(mx-dx,drag==CALC ? 288 : drag==LINUX_APP ? 544 : 450,width-b->x);
             b->h=clamp(my-dy,drag==CALC ? 348 : 320,height-BAR-b->y);
         } else {
             b->x=clamp(mx-dx,0,width-b->w);
@@ -463,6 +463,8 @@ void pointer_event(int buttons)
             drag=-1;
         }
     }
+    bool over=idx>=0 && hits[idx].app==LINUX_APP && hits[idx].action==SURFACE && drag<0 && !popup;
+    way_pointer(over,buttons);
     prev=buttons;
 }
 
@@ -514,7 +516,7 @@ void key_event(int code)
     if (id>=0) {
         if (code==QUIT || code==23) close_window(id);
         else app_key(id,code);
-    } else if (code>='1' && code<='6') launch(code-'1');
+    } else if (code>='1' && code<'1'+APPS) launch(code-'1');
     else if (code=='\n') launch(selected<0 ? TERM : selected);
     else if (code==DOWN || code==UP)
         selected=selected<0 ? 0 : (selected+(code==UP ? APPS-1 : 1))%APPS;

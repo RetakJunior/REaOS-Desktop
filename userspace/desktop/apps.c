@@ -196,6 +196,7 @@ static void draw_system(Box b)
 
 void app_open(int id)
 {
+    if (id==LINUX_APP) way_open();
     if (id==TERM) term_start();
     if (id==NOTES || id==FILES) doc_open(id);
     if (id==SYSTEM) { uname(&info); tasks=false; }
@@ -207,6 +208,7 @@ void app_draw(int id, Box b)
 {
     switch (id) {
     case FILES: case NOTES: doc_draw(id,b); break;
+    case LINUX_APP: way_draw(b); break;
     case TERM: term_draw(b); break;
     case SYSTEM: draw_system(b); break;
     case CALC: draw_calc(b); break;
@@ -237,13 +239,15 @@ void app_click(Hit item, bool twice)
 
 void app_key(int id, int code)
 {
-    if (id==TERM) term_key(code);
+    if (id==LINUX_APP) way_key(code);
+    else if (id==TERM) term_key(code);
     else if (id==CALC) calculate(code);
     else if (id==NOTES || id==FILES) doc_key(id,code);
 }
 
 bool app_close(int id)
 {
+    if (id==LINUX_APP) way_stop();
     if (id==TERM) term_stop();
     if (id==NOTES) return save_notes();
     return true;

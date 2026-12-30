@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="tr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>REaOS · Brave deneyi</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#101f39;color:#fcfcff;font:16px "DejaVu Sans",sans-serif}
+header, footer {display:flex;align-items:center;justify-content:space-between}
+header {height:70px;padding:0 36px;border-bottom:1px solid #334360}
+header strong {font-size:19px}
+header span {color:#79ebcc;font-size:13px}
+main {padding:34px 36px}
+h1 {font-size:31px;letter-spacing:-1px;margin:0 0 10px}
+p {margin:0;color:#c1d0e9;font-size:14px}
+section {position:absolute;top:190px;left:36px;right:36px;height:151px;
+  background:#203454;border-radius:16px;padding:24px 26px}
+small {color:#9bb6d6;font-size:13px}
+output {display:block;font-weight:bold;font-size:40px;margin-top:14px}
+button {position:absolute;right:26px;top:57px;width:158px;height:56px;border:0;
+  font: bold 16px "DejaVu Sans";cursor:pointer;border-radius:11px;color:#251f33;background:#ffbd83}
+.done button {background:#62eac8}
+.done output {color:#7cf1d3}
+footer {position:absolute;left:36px;right:36px;bottom:30px;font-size:13px;color:#acbed9}
+</style>
+<header><strong>REaOS</strong><span>● &nbsp;Çevrimdışı</span></header>
+<main>
+<h1>Brave Linux</h1>
+<p>Bu yerel sayfayı Brave çiziyor. İşlemi JavaScript ile çözmek için düğmeye basın.</p>
+<section><small>JavaScript deneyi</small><output>6 × 7 = ?</output><button>Hesapla</button></section>
+</main>
+<footer><span>REaOS 0.0.4 &nbsp; / &nbsp; x86_64</span><span id="engine"></span></footer>
+<script>
+const button = document.querySelector("button");
+const output = document.querySelector("output");
+document.querySelector("#engine").textContent = "Chromium " + navigator.userAgent.match(/Chrome\/([\d.]+)/)[1];
+button.onclick = () => {
+    const done = document.body.classList.toggle("done");
+    output.textContent = "6 × 7 = " + (done ? 6 * 7 : "?");
+    button.textContent = done ? "Sıfırla" : "Hesapla";
+};
+</script>
+</html>

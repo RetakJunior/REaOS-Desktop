@@ -40,7 +40,7 @@ void term_start(void)
         dup2(out[1],2);
         close(in[0]); close(in[1]); close(out[0]); close(out[1]);
         signal(SIGPIPE,SIG_DFL);
-        chdir("/");
+        if (chdir("/")) _exit(127);
         execl("/bin/sh","sh","--desktop",(char *)NULL);
         _exit(127);
     }

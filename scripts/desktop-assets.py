@@ -69,6 +69,16 @@ def icon(name):
         for y, x in [(14, 17), (24, 31), (34, 21)]:
             box(10, y-1, 28, 2, 1, "#09536a")
             box(x-4, y-4, 8, 8, 4, "white")
+    elif name == "pixels" and Path("/input/brave.deb").is_file():
+        box(3, 3, 42, 42, 11, "#ff6233")
+        for x in (8, 17):
+            ctx.ellipse((4*x, 32, 4*(48-x), 160), outline="white", width=8)
+        for y in (18, 30):
+            line([(10, y), (38, y)], "white", 2)
+    elif name == "pixels":
+        box(3, 3, 42, 42, 11, "#272059")
+        for i, color in enumerate(("#67ebce", "#bda4ff", "#ff73a7", "#ffc551")):
+            box(10+(i%2)*15, 10+(i//2)*15, 13, 13, 3, color)
     elif name == "system":
         box(20, 32, 8, 10, 1, "#afcde5")
         box(12, 40, 24, 4, 2, "#edf6fc")
@@ -81,7 +91,7 @@ def icon(name):
 
 
 with (out / "icons.raw").open("wb") as f:
-    for name in ("files", "term", "notes", "calc", "prefs", "system", "orchid"):
+    for name in ("files", "term", "notes", "calc", "prefs", "system", "pixels", "orchid"):
         tile = icon(name)
         for side in (16, 24, 32, 48):
             f.write(tile.resize((side, side), Image.Resampling.LANCZOS).tobytes("raw", "BGRA"))

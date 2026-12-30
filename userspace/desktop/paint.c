@@ -277,3 +277,16 @@ void present(bool all)
     oldx=mx;
     oldy=my;
 }
+
+/* Scale a client's last complete frame while a new configure is pending. */
+void blit(Box b, const uint32_t *src, int w, int h)
+{
+    for (int y=max(0,-b.y); y<min(b.h,height-b.y); y++) {
+        const uint32_t *row=src+(y*h/b.h)*w;
+        int start=max(0,-b.x), end=min(b.w,width-b.x);
+        if (start>=end) continue;
+        uint32_t *out=canvas+(y+b.y)*width+b.x+start;
+        if (w==b.w) memcpy(out,row+start,(end-start)*sizeof *out);
+        else for (int x=start; x<end; x++) *out++=row[x*w/b.w];
+    }
+}

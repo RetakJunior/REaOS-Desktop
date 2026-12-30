@@ -61,8 +61,8 @@ static void session(int mouse)
     printf("REaOS desktop ready %dx%dx%d mouse=%d\n",width,height,depth,mouse>=0);
     fflush(stdout);
     while (running()) {
-        struct pollfd fds[] = {{0,POLLIN,0},{mouse,POLLIN,0},{term_fd(),POLLIN,0}};
-        if (poll(fds,3,pending ? 70 : 250)<0 && errno!=EINTR) break;
+        struct pollfd fds[] = {{0,POLLIN,0},{mouse,POLLIN,0},{term_fd(),POLLIN,0},{way_fd(),POLLIN,0}};
+        if (poll(fds,4,way_fd()>=0 ? 25 : pending ? 70 : 250)<0 && errno!=EINTR) break;
         int ox=mx, oy=my;
         if (pending && millis()>=deadline) {
             if (pending==1) key_event(27);
@@ -89,11 +89,13 @@ static void session(int mouse)
             }
         }
         if (fds[2].revents && fds[2].fd==term_fd()) term_read();
+        way_process();
         desktop_tick();
         if (dirty) render();
         if (dirty || mx!=ox || my!=oy) present(dirty);
         dirty=false;
     }
+    way_stop();
     term_stop();
 }
 

@@ -16,11 +16,17 @@ def run(iso, firmware, phase, disk=None):
     serial = folder / "boot.log"
     command = [
         "qemu-system-x86_64", "-no-user-config", "-nodefaults", "-no-reboot",
-        "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "1024", "-smp", "2",
+        "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "3072" if phase=="brave" else "1024", "-smp", "2",
         "-nic", "none", "-display", "none", "-vga", "std", "-boot", "d",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-serial", "file:boot.log", "-monitor", "stdio", "-cdrom", str(iso),
     ]
+    if phase == "brave":
+        image = iso.parent / "brave.img"
+        if not image.is_file() or image.is_symlink() or disk is not None:
+            raise ValueError("Dedicated read-only Brave volume required")
+        command += ["-drive", f"if=none,id=lab,format=raw,readonly=on,file={image}",
+                    "-device", "virtio-blk-pci,disable-modern=on,drive=lab,serial=REAOS-BRAVE-TEST"]
     if disk:
         if not disk.is_file() or disk.is_symlink() or disk.parent.parent != iso.parent:
             raise ValueError("Only a disposable test image may be attached")
@@ -127,6 +133,32 @@ def run(iso, firmware, phase, disk=None):
             attached = phase in ("write", "restore")
             assert ("REaOS home: persistent" if attached else "REaOS home: ram") in ready
             assert ("storage=disk" if attached else "storage=ram") in ready
+            if phase == "brave":
+                click(65, 625, twice=True)
+                expect("brave: read-only test mounted")
+                expect("desktop: open Brave Linux")
+                expect("Brave Browser 159.1.101.68", 60)
+                expect("brave: version exit=0 uid=1000")
+                expect("wayland: frame 656x445", 175)
+                first = capture("brave")
+                # Sample the actual QEMU framebuffer separately from the DOM result.
+                at = (410*w+664)*3
+                assert first[at:at+3] == bytes.fromhex("ffbd83"), "missing Calculate button"
+                for name, value, color in (("answer", "42", "62eac8"), ("reset", "?", "ffbd83")):
+                    click(720, 416)
+                    expect("brave: Input.dispatchMouseEvent")
+                    expect("brave: Input.dispatchMouseEvent")
+                    expect("7 = "+value+'"', 30)
+                    expect("brave: PNG 656x445", 30)
+                    move(966, 600)
+                    screen = capture(name)
+                    assert screen[at:at+3] == bytes.fromhex(color), name
+                press("ctrl-w")
+                expect("brave: page exit=0 signal=0", 25)
+                expect("desktop: close Brave Linux")
+                poweroff()
+                print("Brave Linux offline click + reset PASS", flush=True)
+                return
             if phase in ("foreign", "invalid", "ram"):
                 if phase != "ram":
                     assert "REaOS home: rejected image" in ready
@@ -168,6 +200,39 @@ def run(iso, firmware, phase, disk=None):
                 return
             desktop = capture("desktop")
             assert len(set(desktop[::301])) > 110, "wallpaper missing"
+            # A separate Linux ELF, with its own PID and a real wl_shm buffer.
+            # Check pixels inside cells, away from cursor and window decorations.
+            click(65, 625, twice=True)
+            expect("desktop: open Piksel Atölyesi")
+            identity = expect(" uid=1000")
+            assert re.search(r"pixels: Linux +/ +glibc [0-9.]+ +/ +Wayland +/ +PID [0-9]+ uid=1000", identity)
+            expect("wayland: frame 656x445")
+            wx, wy = (w-660)//2-min(w//10,105), (bar-488)//2-28
+
+            def sample(name, x, y, rgb):
+                data = capture(name)
+                pos = ((wy+y)*w+wx+x)*3
+                assert data[pos:pos+3] == bytes.fromhex(rgb), (name, data[pos:pos+3].hex())
+
+            sample("pixels", 165, 219, "ffa08b")
+            click(wx+607, wy+70)
+            sample("blank", 165, 219, "ffffff")
+            drag(wx+165, wy+219, 140, 90)
+            sample("stroke", 165, 219, "74edc5")
+            keys("z")
+            sample("undo", 165, 219, "ffffff")
+            click(wx+598, wy+20)
+            expect("desktop: maximize Piksel Atölyesi")
+            expect(f"wayland: frame {w-4}x{bar-43}")
+            click(w-62, 20)
+            expect("desktop: restore Piksel Atölyesi")
+            expect("wayland: frame 656x445")
+            press("ctrl-w")
+            expect("desktop: close Piksel Atölyesi")
+            click(473, h-30)
+            expect("wayland: frame 656x445")
+            press("alt-f4")
+            expect("desktop: close Piksel Atölyesi")
             click(60, 48, twice=True)
             expect("desktop: open Dosyalar")
             x = max(16, (w-640)//2-min(w//10,105))
@@ -279,7 +344,7 @@ def run(iso, firmware, phase, disk=None):
             expect("REaOS shell", 50)
             expect("/ $ ")
             keys("uname -a\n")
-            expect("REaOS 0.0.3")
+            expect("REaOS 0.0.4")
             expect("/ $ ")
             keys("cat /root/Not.txt\n")
             expect("cat /root/Not.txt\nreaos live\n")
@@ -322,10 +387,14 @@ def run(iso, firmware, phase, disk=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("iso", type=Path)
+    p.add_argument("--brave", action="store_true")
     args = p.parse_args()
     if os.geteuid() == 0 or args.iso.is_symlink() or not args.iso.is_file():
         p.error("unprivileged user and regular ISO file required")
     iso = args.iso.resolve()
+    if args.brave:
+        run(iso, "bios", "brave")
+        raise SystemExit(0)
     seed = iso.parent / "REaOS-home.img"
     if not seed.is_file() or seed.is_symlink():
         p.error("fresh REaOS-home.img required")

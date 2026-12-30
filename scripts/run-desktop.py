@@ -35,15 +35,18 @@ def validate_image(path):
             "Disk kimliği doğrulanamadı. Mevcut dosya korunuyor.")
 
 
-def find_build(path):
+def find_build(path, brave=False):
+    stamp = "brave-validated" if brave else "validated"
     if path is None:
         candidates = [p for p in OUT.glob("live-*")
-                      if not p.is_symlink() and (p / "validated").is_file()]
-        require(candidates, "Önce bash scripts/live-check.sh ile bir sürüm derleyin.")
-        path = max(candidates, key=lambda p: (p / "validated").stat().st_mtime)
+                      if not p.is_symlink() and (p / stamp).is_file()]
+        require(candidates, "Önce bash scripts/live-check.sh --brave paket.deb ile denemeyi derleyin."
+                if brave else "Önce bash scripts/live-check.sh ile bir sürüm derleyin.")
+        path = max(candidates, key=lambda p: (p / stamp).stat().st_mtime)
     path = path.absolute()
     require(path.parent == OUT and not path.is_symlink() and path.is_dir(),
             "Projenin out dizinindeki bir derlemeyi seçin.")
+    require((path / stamp).is_file(), "Seçilen kip için doğrulanmış bir derleme gerekli.")
     iso = path / "REaOS.iso"
     require(not iso.is_symlink() and iso.is_file(), "ISO bulunamadı.")
     with iso.open("rb") as f:
@@ -77,8 +80,8 @@ def display_options(check):
     return args
 
 
-def command(iso, image, check):
-    # Only the single image is writable. No /home, block device, host network,
+def command(iso, image, check, brave=False, log=None):
+    # Only the regular home image is writable. The lab image is read-only. No /home, block device, host network,
     # shared folder, USB, host audio or KVM. SDL uses the local display socket.
     args = ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
@@ -99,35 +102,42 @@ def command(iso, image, check):
     if not check and Path("/usr/share/X11").is_dir():
         args += ["--ro-bind", "/usr/share/X11", "/usr/share/X11"]
     args += display_options(check)
-    args += ["--ro-bind", str(iso), "/boot/live.iso", "--bind", str(image), "/disk/home.img"]
+    args += ["--ro-bind", str(iso), "/boot/live.iso"]
+    if brave:
+        args += ["--ro-bind", str(image), "/disk/brave.img"]
+        disk = "if=none,id=home,format=raw,readonly=on,file=/disk/brave.img"
+        serial = "REAOS-BRAVE-TEST"
+    else:
+        args += ["--bind", str(image), "/disk/home.img"]
+        disk = "if=none,id=home,format=raw,cache=writethrough,file=/disk/home.img"
+        serial = "REAOS-HOME-V1"
     if check:
-        args += ["--bind", str(image.parent/"boot.log"), "/disk/boot.log"]
+        args += ["--bind", str(log), "/disk/boot.log"]
     args += ["qemu-system-x86_64", "-name", "REaOS Desktop", "-nodefaults", "-no-user-config",
-             "-machine", "pc,accel=tcg", "-cpu", "max", "-smp", "2", "-m", "1024",
+             "-machine", "pc,accel=tcg", "-cpu", "max", "-smp", "2", "-m", "3072" if brave else "1024",
              "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
              "-nic", "none", "-vga", "std", "-display", "sdl,gl=off", "-boot", "d",
              "-cdrom", "/boot/live.iso", "-drive",
-             "if=none,id=home,format=raw,cache=writethrough,file=/disk/home.img",
-             "-device", "virtio-blk-pci,disable-modern=on,drive=home,serial=REAOS-HOME-V1",
+             disk, "-device", "virtio-blk-pci,disable-modern=on,drive=home,serial="+serial,
              "-monitor", "stdio" if check else "none", "-serial", "file:/disk/boot.log" if check else "none"]
     return args
 
 
-def test_launcher(iso, image):
-    log = image.parent / "boot.log"
+def test_launcher(iso, image, directory, brave=False):
+    log = directory / "boot.log"
     log.touch(exist_ok=False)
-    with subprocess.Popen(command(iso, image, True), stdin=subprocess.PIPE,
+    with subprocess.Popen(command(iso, image, True, brave, log), stdin=subprocess.PIPE,
                           stdout=subprocess.DEVNULL) as vm:
         try:
             end = time.monotonic()+70
             while time.monotonic() < end and vm.poll() is None:
                 text = log.read_text(errors="replace")
                 if "REaOS desktop ready" in text:
-                    require("storage=disk" in text, "Kalıcı disk açılamadı.")
+                    require(("storage=ram" if brave else "storage=disk") in text, "Beklenmeyen disk kipi.")
                     vm.stdin.write(b"system_powerdown\n")
                     vm.stdin.flush()
                     require(vm.wait(timeout=20) == 0, "Kapanış hatası.")
-                    print("SDL ve kalıcı depolama testi geçti.")
+                    print("SDL açılış testi geçti.")
                     return
                 time.sleep(.2)
             raise SystemExit("SDL ile açılış başarısız.")
@@ -141,10 +151,24 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("build", type=Path, nargs="?")
     p.add_argument("--check", action="store_true", help="use dummy SDL and a disposable copy")
+    p.add_argument("--brave", action="store_true", help="isolated offline Brave experiment, no home disk")
     args = p.parse_args()
     require(os.geteuid() != 0 and not OUT.is_symlink(), "Normal kullanıcı ve yerel out dizini gerekli.")
     os.umask(0o077)
-    iso = find_build(args.build)
+    iso = find_build(args.build, args.brave)
+    if args.brave:
+        disk = iso.parent / "brave.img"
+        require(disk.is_file() and not disk.is_symlink() and disk.stat().st_size == 640*1024*1024,
+                "Brave deneme diski bulunamadı.")
+        with disk.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(digest+"  brave.img" in (iso.parent/"SHA256SUMS").read_text().splitlines(),
+                "Brave imajı doğrulanamadı.")
+        if args.check:
+            with tempfile.TemporaryDirectory(dir=OUT) as temp:
+                test_launcher(iso, disk, Path(temp), brave=True)
+            return
+        raise SystemExit(subprocess.call(command(iso, disk, False, brave=True)))
     seed = iso.parent / "REaOS-home.img"
     if args.check or not os.path.lexists(PROFILE):
         validate_image(seed)
@@ -156,7 +180,7 @@ def main():
             fresh = Path(temp) / "home.img"
             shutil.copyfile(seed, fresh)
             if args.check:
-                test_launcher(iso, fresh)
+                test_launcher(iso, fresh, Path(temp))
                 return
             os.link(fresh, PROFILE)
     validate_image(PROFILE)

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: EUPL-1.2 */
 #define _GNU_SOURCE
 #include "ui.h"
+#include <sys/statvfs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>

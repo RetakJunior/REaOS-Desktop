@@ -5,7 +5,15 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { FILES, TERM, NOTES, CALC, PREFS, SYSTEM, APPS, ORCHID = APPS };
+#ifdef REAOS_BRAVE_LAB
+#define LINUX_TITLE "Brave Linux"
+#define LINUX_EXEC "/usr/bin/brave-lab"
+#else
+#define LINUX_TITLE "Piksel Atölyesi"
+#define LINUX_EXEC "/usr/bin/pixels"
+#endif
+
+enum { FILES, TERM, NOTES, CALC, PREFS, SYSTEM, LINUX_APP, APPS, ORCHID = APPS };
 enum { SMALL, NORMAL, BOLD, LARGE };
 enum { BAR = 54, TITLE = 40 };
 enum { INK=0x172844, DIM=0x516883, PAPER=0xF4F8FC, WHITE=0xFFFFFF,
@@ -93,3 +101,12 @@ void save_preferences(void);
 void draw_storage(Box b);
 void open_storage(void);
 void browse_home(void);
+
+void way_open(void);
+void way_stop(void);
+int way_fd(void);
+void way_process(void);
+void way_draw(Box b);
+void way_key(int ch);
+void way_pointer(bool over, int buttons);
+void blit(Box b, const uint32_t *src, int w, int h);
