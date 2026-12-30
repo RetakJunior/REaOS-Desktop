@@ -1,6 +1,6 @@
 # REaOS Ev diski
 
-REaOS 0.0.3, sistemi ISO'dan açar. Belgeler ve kişisel ayarlar için bağımsız bir 128 MiB sanal disk kullanır. İlk açılışta dosya sistemi ve günlüğü için ayrılan alan sonrasında yaklaşık 103 MiB boş yer kalır. Sistem dizinleri ve `/tmp` yeniden başlatıldığında sıfırlanır.
+REaOS 0.0.4 normal masaüstü, sistemi ISO'dan açar. Belgeler ve kişisel ayarlar için bağımsız bir 128 MiB sanal disk kullanır. İlk açılışta dosya sistemi ve günlüğü için ayrılan alan sonrasında yaklaşık 103 MiB boş yer kalır. Sistem dizinleri ve `/tmp` yeniden başlatıldığında sıfırlanır.
 
 ## Başlatma
 
