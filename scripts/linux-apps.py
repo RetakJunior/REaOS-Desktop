@@ -104,11 +104,22 @@ def build(root):
         if "desktop" in meta:
             import_desktop(pkg, root, meta["desktop"], jwm.find("RootMenu"))
     jwm.write(config, encoding="utf-8", xml_declaration=True)
-    shortcuts = root / "usr/share/reaos/Uygulamalar"
-    shortcuts.mkdir()
+    # Xfe resolves a shortcut relative to the directory that contains it.
+    shortcuts = root / "home/reaos/Uygulamalar"
+    shortcuts.mkdir(parents=True)
     for program in jwm.findall("RootMenu/Program"):
         name = Path(program.text.split()[0]).name
-        (shortcuts / name).symlink_to("/usr/bin/" + name)
+        (shortcuts / name).symlink_to("../../../usr/bin/" + name)
+    # Xfe checks whether an executable is binary or a text script via file -i.
+    (root / "usr/lib/file").mkdir(parents=True, exist_ok=True)
+    shutil.copy("/usr/lib/file/magic.mgc", root / "usr/lib/file")
+    (root / "usr/share/misc").mkdir(exist_ok=True)
+    (root / "usr/share/misc/magic.mgc").symlink_to("../../lib/file/magic.mgc")
+    for folder in ("usr/share/icons/hicolor", "usr/share/pixmaps"):
+        if (pkg / folder).is_dir():
+            shutil.copytree(pkg / folder, root / folder, symlinks=True)
+    (root / "usr/share/icons/hicolor").mkdir(parents=True, exist_ok=True)
+    shutil.copy("/usr/share/icons/hicolor/index.theme", root / "usr/share/icons/hicolor")
     icons = "usr/share/icons/Adwaita"
     shutil.copytree("/" + icons, root / icons, ignore=shutil.ignore_patterns("cursors"), symlinks=True)
     for folder in ("usr/lib/X11/xedit", "etc/X11/app-defaults", "usr/share/doc",
@@ -119,7 +130,7 @@ def build(root):
                 "xwininfo xprop xdpyinfo xmessage xfontsel xload")
     for binary in binaries.split():
         shutil.copy(pkg / "usr/bin" / binary, root / "usr/bin")
-    for binary in ("xkbcomp", "bash", "busybox"):
+    for binary in ("xkbcomp", "bash", "busybox", "file"):
         shutil.copy(Path("/usr/bin") / binary, root / "usr/bin")
     tools = ("ls cat uname date id df env echo pwd mkdir cp mv rm grep ps top "
              "head tail touch sleep clear vi find sort wc free")

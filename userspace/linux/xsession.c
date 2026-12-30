@@ -134,8 +134,7 @@ bool xsession_start(void)
 {
     struct utsname u;
     if (uname(&u) || strcmp(u.sysname,"REaOS") || access("/etc/reaos-live",F_OK)) return false;
-    if (mkdir("/home/reaos",0700) || chown("/home/reaos",1000,1000) ||
-        symlink("/usr/share/reaos/Uygulamalar","/home/reaos/Uygulamalar") ||
+    if (chmod("/home/reaos",0700) || chown("/home/reaos",1000,1000) ||
         symlink("/usr/share/reaos/786143.jpg","/home/reaos/786143.jpg") ||
         mkdir("/tmp/browser",0700) || chown("/tmp/browser",1000,1000) ||
         mkdir("/tmp/browser/cache",0700) || chown("/tmp/browser/cache",1000,1000) || mount_apps()) {
