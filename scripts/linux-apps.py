@@ -140,6 +140,11 @@ def build(root):
     for name in ("libgtk-3.so.0", "libnssckbi.so", "libsoftokn3.so", "libfreebl3.so", "libasound.so.2"):
         shutil.copy(Path("/usr/lib/x86_64-linux-gnu") / name, lib / name)
         pending.append(lib / name)
+    # Use Ubuntu LTS GdkPixbuf with in-process PNG and JPEG support. Newer
+    # releases require the Glycin service stack, absent from the guest.
+    pixlib = "libgdk_pixbuf-2.0.so.0"
+    shutil.copy(pkg / "usr/lib/x86_64-linux-gnu" / pixlib, lib / pixlib)
+    pending.append(lib / pixlib)
     # GTK loads icon decoders dynamically, outside DT_NEEDED.
     pixbuf = Path("usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0")
     plugin = pixbuf / "loaders/libpixbufloader_svg.so"

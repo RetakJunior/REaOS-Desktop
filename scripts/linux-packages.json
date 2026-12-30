@@ -40,5 +40,8 @@
   "pool/universe/g/gpicview/gpicview_0.3.1-1build1_amd64.deb": {
     "sha256": "5a567a17361d22e81e99e668ce8bc575db0f5686ce227b8e19f05871ceba8ab2",
     "desktop": "gpicview.desktop"
+  },
+  "pool/main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.42.10+dfsg-3ubuntu3.4_amd64.deb": {
+    "sha256": "2c2bb5167f4e2de939eaaf01e6461e832e492ffb8cf4907d4a18cd09a018a569"
   }
 }
