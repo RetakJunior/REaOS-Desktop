@@ -26,24 +26,33 @@ QEMU 10.2.1 TCG, x86_64, iki sanal işlemci, 1 GiB RAM, standart VGA, IDE DVD, S
 
 BIOS'ta üç ek senaryo çalıştırıldı. Disksiz, farklı seri numaralı ve geçersiz imaj işaretli açılışlar RAM oturumuna düştü. Her birinde bir not kaydedildi. Reddedilen iki imajın ve boş şablonun SHA-256 değerleri deneme öncesi ve sonrasında aynı kaldı.
 
-Her iki başlatıcı da `--check` ile görünmez SDL ekranında sınandı. Normal oturumda boş bir Ev kopyası ve Brave oturumunda salt okunur test imajı kullanıldı.
+Standart başlatıcı, `--check` ile geçici bir Ev diski kopyası ve görünmez SDL ekranında sınandı.
 
-## Brave Linux, ayrı BIOS denemesi
+## Hazır Linux uygulamaları, ayrı BIOS oturumu
 
-Aynı REaOS çekirdeği 3 GiB RAM ile başlatıldı. [Brave 1.101.68](BRAVE.md) paketi ve 80 kitaplık 640 MiB salt okunur VirtIO imajından okundu. Test ISO'sunun SHA-256 değeri `4ed22d106702b4b2102a9804ab9c4b9e8953bc2e72799d5c8a8736dea156d502`. Kişisel Ev diski bağlanmadı.
+[554eb709](https://github.com/RetakJunior/REaOS-Desktop/commit/554eb709) sürümünün REaOS çekirdeği ile [2d3d25bb](https://github.com/RetakJunior/REaOS-Desktop/commit/2d3d25bb) kullanıcı alanı birlikte sınandı. İki revizyon arasında yalnızca Linux uygulama paketleyicisi ve X.Org oturumunun başlatılması değişti. Tam derleme kesilince önceki çekirdek ve Brave imajının sağlama toplamları yeniden kontrol edilerek masaüstü paketlendi. XTerm'deki çekirdek kimliği bu nedenle `554eb709` gösterir.
 
-| Gözlem | Sonuç |
+İlk oturum Xfe çift tıklama testini geçti ve Brave penceresi açıldıktan sonra kesildi. Tarayıcı kontrolü aynı ISO ve diskle ayrı bir QEMU açılışında tamamlandı. Son açılışta `init: poweroff` ardından `init: reboot` ve X sunucusu bağlantısının kapandığı kaydedildi. QEMU `-no-reboot` ile sıfır koduyla kapandı. Bu sonuç fiziksel güç kesmeyi doğrulamaz.
+
+Sanal makinede 3 GiB RAM, standart VGA, iki sanal işlemci ve salt okunur 640 MiB VirtIO imajı kullanıldı. Brave ve 80 kitaplık bu imajdan okundu. Ağ kartı ve kişisel Ev diski bağlanmadı.
+
+| Uygulama | Deneme |
 |---|---|
-| UID 1000 altında sürüm sorgusu | `Brave Browser 159.1.101.68 unknown`, çıkış 0 |
-| CDP bağlantısı | Chromium 159.0.8154.113, özel boru |
-| Çift tıklama, yerel HTML ve ilk kare | 656 × 445, PNG, 20.958 bayt |
-| QEMU fare tıklamasıyla JavaScript ve ikinci kare | 6 × 7 = 42, düğme rengi #62eac8 |
-| Sıfırlama | 6 × 7 = ?, düğme rengi #ffbd83 |
-| Pencereyi kapatma ve sistemden çıkış | Brave çıkış kodu 0, QEMU kapandı |
+| [XTerm ve Bash](results/xterm.png) | `uname -a` çıktısında REaOS 0.0.4, `id` çıktısında UID ve GID 1000, `ls /usr/bin` ile programlar görüldü. |
+| [LXTask](results/lxtask.png) | Görev yöneticisi açıldı. CPU ve bellek göstergeleri göründü. Süreç listesinin doğruluğu sınanmadı. |
+| [GPicView](results/gpicview.png) | `786143.jpg` yüklendi. |
+| [XCalc](results/xcalc.png) ve [XEdit](results/xedit.png) | Panelden ayrı pencereler açıldı. XEdit'e klavyeyle metin gönderildi. |
+| [Xfe](results/xfe.png) ve [L3afpad](results/l3afpad.png) | [Uygulamalar](results/shortcuts.png) klasöründeki `l3afpad` kısayoluna çift tıklandı. Editör açıldı ve Alt+F4 ile kapatılınca odak Xfe’ye döndü. |
+| [Brave](results/brave.png) | X11 penceresinde sekme çubuğu ve yerel JPEG görüldü. |
+| [Brave sürümü](results/brave-version.png) | Ctrl+L ile `brave://version` açıldı. Brave 1.101.68 ve Chromium 159.0.8154.113 okundu. |
 
-İki tıklamanın ardından 656 × 445 pikselin tamamı başlangıç karesiyle eşleşti. Deneme imajı hazırlayıcısına farklı bir paket verildiğinde SHA-256 kontrolü dosyayı açmadan reddetti.
+[Test](../tests/desktop_boot.py) X11 pencere sınıflarını, QEMU ekranında terminal metninin rengini, fotoğraftaki mavi alanı ve adres çubuğu ile sürüm satırının piksel desenlerini kontrol eder. Font veya paket sürümü değişirse bu desenlerin yeni ekran görüntüsüyle karşılaştırılması gerekir. [Paket testleri](../tests/linux_packages.py) `python3 tests/linux_packages.py` ile çalışır. Katalog biçimini, basit başlatıcıları, yinelenen programları ve geçersiz girdilerin reddini sınar.
 
-D-Bus hizmeti bulunamadı. Chromium sayfanın ilk çizim süreleriyle ilgili tutarsızlık bildirdi. Bu test hız ölçümü için kullanılmamalıdır. Tarayıcının yerel arayüzü, sürekli video ve çevrimiçi gezinme kapsam dışındadır.
+- ISO SHA-256 `6eda326ca0bcb08f35cf22b8ad8b394d85a2d717b95cf8e58f8d313f403db78c`
+- REaOS ELF SHA-256 `6005be10153bd54d09b5a7bcb1c726a5e47d585defca65702ad100eb05fc8464`
+- Brave diski SHA-256 `cc75dcc5a18c3c6d29c696c43e463d135654ac29892fed7c2e8a3eef70a2f4d0`
+
+Günlükte bazı tema simgeleri, eksik D-Bus ve UPower hizmetleri hakkında uyarılar görülebilir. Bu deneme uygulamaların açılışını ve belirtilen işlemleri kapsar. Ağ, GPU, ses, medya oynatma, profili yeniden kullanma ve uzun süreli kararlılık bu kapsamın dışındadır.
 
 ## Görüntüler ve kayıtlar
 

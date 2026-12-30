@@ -4,9 +4,24 @@ Tercih edilen yol proje kökünden `bash scripts/live-check.sh` komutudur. Yöne
 
 Gereksinimler Linux x86_64, GCC, glibc geliştirme dosyaları, libffi8, libwayland-dev, libwayland-bin (wayland-scanner), wayland-protocols (kararlı xdg-shell XML), Bubblewrap, Bash, GNU Make, mawk, Clang, ld.lld, llvm-nm, musl-gcc, CPIO, GRUB i386-pc ve x86_64-efi modülleri, grub-mkrescue, mtools, xorriso, e2fsprogs (mke2fs ve e2fsck), Python 3.11 veya üstü, Pillow (FreeType ve JPEG desteği), DejaVu Sans (fonts-dejavu-core), QEMU x86 (pencereli kullanım için SDL modülü), SeaBIOS ve OVMF 4M. Betik Debian/Ubuntu dizin düzenini kullanır. İsteğe bağlı `REAOS_TOOLCHAIN` salt okunur bir dizindir. Bu durumda LLVM 21, musl başlıkları, statik kitaplık, QEMU, SeaBIOS, OVMF ve xorriso bu dizinin usr altından okunur.
 
-Bu sürümün Linux kullanıcı alanı Debian/Ubuntu amd64 dizin düzenindeki glibc, libffi ve libwayland kitaplıklarını imaja kopyalar. Başka bir dağıtım kullanıyorsanız önce `scripts/linux-runtime.sh` içindeki yolları kontrol edin. `REAOS_TOOLCHAIN` altında varsa `usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml` tercih edilir. [Brave deneyi](BRAVE.md) ayrıca hazırlanır ve kendi salt okunur diskini kullanır.
+Bu sürümün Linux kullanıcı alanı Debian/Ubuntu amd64 dizin düzenindeki glibc, libffi ve libwayland kitaplıklarını imaja kopyalar. Başka bir dağıtım kullanıyorsanız önce `scripts/linux-runtime.sh` içindeki yolları kontrol edin. `REAOS_TOOLCHAIN` altında varsa `usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml` tercih edilir. [Linux uygulamaları](BRAVE.md) ayrıca hazırlanır ve kendi salt okunur diskini kullanır.
 
 Başarılı bir testten sonra `python3 scripts/run-desktop.py` son doğrulanmış sürümü açar. Belirli bir sürümü seçmek için çıktıda görünen `out/live-...` dizinini argüman olarak verin. `--check` seçeneği SDL'yi görünmez ekranla ve yeni bir disk kopyasıyla sınar. Depolama ve yedekleme için [Ev diski kılavuzuna](STORAGE.md) bakın. `out/toolchain` varsa başlatıcı bunu kendiliğinden algılar. Derlemeye bu dizini vermek için `REAOS_TOOLCHAIN="$PWD/out/toolchain" bash scripts/live-check.sh` kullanın.
+
+## X.Org ve Linux uygulamaları
+
+İlk komut paketleri HTTPS üzerinden proje altına indirir. Sonraki iki komut sanal makineyi ağsız çalıştırır. Yerel araç dizini kullanıyorsanız ikinci komutun başına `REAOS_TOOLCHAIN="$PWD/out/toolchain"` ekleyin.
+
+```bash
+python3 scripts/linux-apps.py --download
+bash scripts/live-check.sh --linux
+python3 scripts/run-desktop.py --linux --check
+python3 scripts/run-desktop.py --linux
+```
+
+Bu kip ayrıca dpkg-deb, GNU readelf, file ve libmagic veritabanı, X11 geliştirme başlıkları, libXtst.so.6, XKB verileri ve xkbcomp, mkfontdir, xfonts-base, X11 rgb.txt, Bash, Dash, BusyBox, terminfo, derlenmiş GLib şemaları, Adwaita simgeleri, MIME önbelleği, GdkPixbuf SVG yükleyicisi, GTK3, NSS, ALSA ve paketlerin dinamik kitaplıklarını kullanır. Yapı Ubuntu 26.04 uyumlu amd64 dizinlerini bekler. `scripts/linux_elf.py` doğrudan ve dolaylı ELF bağımlılıklarını okur. Paket kurulum betikleri çalıştırılmaz. [Sürümler, paket ekleme ve sınırlar](BRAVE.md)
+
+## Diğer derleme hedefleri
 
 Yalnızca ayrı bir derleme ortamında `make ARCH=x86_64 live` ile aynı çekirdeği ve programları paketleyebilirsiniz. Bu hedef dağıtım paketleri indirmez. `build/REaOS.iso`, `build/reaos.elf` ve yoksa `build/REaOS-home.img` üretir. Klasik `iso` ve `test` hedefleri farklı, kapsamlı ve ağ gerektiren laboratuvar işlemleridir.
 

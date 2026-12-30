@@ -1,41 +1,43 @@
-# REaOS 0.0.4 üzerinde Brave Linux
+# REaOS 0.0.4 üzerinde Brave ve Linux uygulamaları
 
-**Bu deneyde gerçek Brave çalışıyor.** x86_64 Linux paketi, sanal makinedeki REaOS çekirdeğinde açılıyor. Tarayıcı yerel bir HTML sayfasını işliyor. **Hesapla** düğmesine basınca sayfadaki JavaScript 6 × 7 işlemini yapıyor. Sonuç 42 olduğunda **Sıfırla** düğmesi yeniden denemenizi sağlıyor.
+[Brave'in Linux amd64 paketi](https://brave-browser-apt-release.s3.brave.com/pool/main/b/brave-browser/brave-browser_1.101.68_amd64.deb) REaOS çekirdeğinde, X.Org üzerinde kendi sekmeleri ve adres çubuğuyla çalışır. Aynı oturumda XTerm, Bash, Xfe ve diğer masaüstü uygulamalarını kullanabilirsiniz.
 
-![REaOS penceresinde Brave ile işlenen sayfa](results/brave.png)
+![QEMU'da Brave ile açılan 786143.jpg](results/brave.png)
 
-## Denemeyi açma
+## İlk açılış
 
-Daha önce doğrulanmış bir deneme imajı varsa proje kökünden çalıştırın.
-
-```bash
-python3 scripts/run-desktop.py --brave
-```
-
-**Brave Linux** simgesine çift tıklayın veya masaüstünde **7** tuşuna basın. Yazılım öykünmesinde ilk açılış zaman alabilir. Bu sanal makine 3 GiB RAM, iki sanal işlemci ve 640 MiB salt okunur bir uygulama imajı kullanır. Sanal ağ kartı ve kişisel Ev diski yoktur. Profil RAM'de tutulur. Masaüstünü kapatınca silinir. Normal masaüstüne dönmek için sanal makineyi kapatın ve `python3 scripts/run-desktop.py` çalıştırın.
-
-## İmajı oluşturma
-
-1. [Canlı sürümün derleme araçlarını](BUILDING.md) hazırlayın. Bu deneme ayrıca dpkg-deb, GNU readelf, libpng-dev, derlenmiş GLib şemaları, Fontconfig ile Brave'in x86_64 kitaplıklarını gerektirir. `REAOS_TOOLCHAIN` altında `usr/include/libpng16` varsa bu başlıklar kullanılabilir.
-2. [Brave'in amd64 paket dizinindeki](https://brave-browser-apt-release.s3.brave.com/dists/stable/main/binary-amd64/Packages) [1.101.68 .deb dosyasını](https://brave-browser-apt-release.s3.brave.com/pool/main/b/brave-browser/brave-browser_1.101.68_amd64.deb) indirin. Paketi ana makineye kurmayın. Aşağıdaki komutta yerel dosyanın yolunu kullanın.
-3. Proje kökünden normal kullanıcı olarak çalıştırın.
+[Derleme gereksinimlerini](BUILDING.md) hazırlayın. Proje ana dizininde normal kullanıcı olarak çalıştırın.
 
 ```bash
-bash scripts/live-check.sh --brave /path/to/brave-browser_1.101.68_amd64.deb
+python3 scripts/linux-apps.py --download
+bash scripts/live-check.sh --linux
+python3 scripts/run-desktop.py --linux
 ```
 
-[İmaj hazırlayıcı](../scripts/brave-image.py) yalnızca SHA-256 değeri `b42cd44a50005c4bae9779ce6376051336722da3de0672fb5260d9c472a0cb25` olan paketi kabul eder. Bu değer HTTPS üzerinden alınan paket diziniyle karşılaştırıldı. Ayrı bir dağıtıcı imzası denetlenmedi. Betik dosyayı ağsız bir Bubblewrap ortamında açar, ELF bağımlılıklarını çalıştırmadan okur ve yeni bir ext2 dosyası oluşturur. Kurulum betikleri çalıştırılmaz. Brave ve çalışma zamanı kitaplıkları Git deposuna eklenmez.
+- Yerel araç zinciriniz `out/toolchain` içindeyse ikinci satırı `REAOS_TOOLCHAIN="$PWD/out/toolchain" bash scripts/live-check.sh --linux` olarak çalıştırın. Doğrulanmış imaj mevcutsa yalnızca son satır gerekir. `--brave` eski komutlarla uyumluluk için `--linux` ile aynı oturumu açar.
+- XTerm kendiliğinden açılır. Bash içinde `id` ve `ls /usr/bin` komutlarını deneyin. F1 ile menüyü açın. **Dosyalar → Uygulamalar** içinde çalıştırılabilir dosyalara bağlantılar bulunur. `l3afpad` kısayoluna çift tıklamak metin düzenleyicisini açar. Xfe betiklerde ek onay isteyebilir.
+- Görev çubuğundaki **Brave** düğmesine tıklayın. Yazılım öykünmesinde ilk açılış bir dakika veya daha uzun sürebilir. Tarayıcı `786143.jpg` dosyasını açar. Ctrl+L ile `brave://version` yazıp Enter'a basın. [Sürüm ekranına bakın](results/brave-version.png).
+- **REaOS → Kapat** veya F12 sanal makineyi kapatır. Bu kipte `/home/reaos` ve `/tmp/browser/profile` geçicidir. Standart masaüstü ve kalıcı Ev diski için `python3 scripts/run-desktop.py` kullanın.
 
-## Görüntü ve girdi yolu
+## Paketler ve çalışma ortamı
 
-- Masaüstü [Wayland sunucusunu](../userspace/desktop/wayland.c) açar. Yalnız bu deneme imajında yedinci uygulama [Brave istemcisidir](../userspace/linux/brave-check.c). Kullanıcı kimliği 1000'dir. Yetki artışı kapalıdır.
-- İstemci gerçek Brave ELF dosyasını önce `--version`, ardından `--headless` ile başlatır. Tarayıcının korumalı alanını kapatan bir seçenek kullanılmaz. Bu test korumalı alanın güvenlik denetimi değildir.
-- Chrome DevTools Protocol (CDP) yalnızca sanal makine içindeki iki özel borudan çalışır. Ağda hata ayıklama portu açılmaz. Brave [yerel sayfayı](../userspace/linux/brave.html) 656 × 445 pikselde oluşturur. İstemci PNG karelerini çözer, Wayland paylaşımlı bellek tamponuna yazar ve tıklamaları sayfaya iletir.
-- [QEMU testi](../tests/desktop_boot.py) tarayıcının sürümünü, sayfanın ürettiği metni, tıklama sonrasında düğme renginin değişmesini, sıfırlamayı ve sıfır çıkış kodunu kontrol eder. `out/live-*/bios-brave-*/` dizininde seri günlük ve ham PPM ekran görüntüleri bulunur.
+[Hazırlama betiği](../scripts/linux-apps.py) Ubuntu arşivinden [sabitlenmiş paketleri](../scripts/linux-packages.json) ve Brave'in kendi deposundan 1.101.68 sürümünü indirir. Önceden var olan dosyanın özeti tutmazsa dosyayı korur ve durur. Brave'in SHA-256 değeri `b42cd44a50005c4bae9779ce6376051336722da3de0672fb5260d9c472a0cb25` olarak [paket diziniyle](https://brave-browser-apt-release.s3.brave.com/dists/stable/main/binary-amd64/Packages) karşılaştırıldı. Betik ayrıca dağıtıcı imzası doğrulamaz.
 
-## Açık işler
+Derleme ağsız Bubblewrap ortamında paketleri tekrar denetler ve `dpkg-deb -x` ile açar. Paketin kurulum betikleri çalışmaz. [ELF bağımlılıkları](../scripts/linux_elf.py) `readelf` ile özyinelemeli bulunur. Kitaplıkların bir bölümü derleme ortamının `/usr` dizininden alınır. GTK için Ubuntu LTS GdkPixbuf, SVG yükleyicisi, simgeler ve MIME verileri eklenir. [Brave imajı](../scripts/brave-image.py) tarayıcıyı ve bağımlılıklarını 640 MiB salt okunur bir ext2 dosyasında tutar. İndirilen paketler, uygulama ikilileri ve sanal diskler Git deposuna girmez. Üçüncü taraf paketler kendi lisanslarına tabidir.
 
-Bu istemci tek bir yerel sayfayı açar. Kareler açılışta ve tıklamadan sonra yenilenir. Tarayıcının kendi Wayland arayüzü, sekmeler, adres çubuğu, sürekli kare akışı, tam klavye, ses, GPU ve HTTPS gezintisi henüz doğrulanmadı. D-Bus bulunmadığı için günlükte masaüstü hizmetlerine bağlantı hataları görülebilir. Sonraki hedefler doğrudan Wayland bağlantısı, birden çok pencere, klavye düzeni, odak ve pano desteğidir.
+[REaOS masaüstü](../userspace/desktop.c) konuk içinde [X.Org oturumunu](../userspace/linux/xsession.c) başlatır. Xvfb ekranı paylaşımlı XWD dosyasından okunur. REaOS görüntüyü kendi framebuffer'ına aktarır, fare ve klavye olaylarını XTEST üzerinden iletir. [JWM](../userspace/linux/jwm.xml) pencereleri yönetir. Uygulamaların ELF yükleyicisi ve sistem çağrıları aynı REaOS çekirdeğini kullanır. Linux kimliği [ilgili süreç ağacıyla](../userspace/linux/launch.h) sınırlıdır. UID ve GID 1000'dir, yeni yetki kazanımı kapalıdır. Brave'in korumalı alanını kapatan bir seçenek verilmez. Bu çalışmada korumalı alanın güvenlik denetimi yapılmadı.
+
+## Yeni bir uygulama ekleme
+
+1. [Paket listesine](../scripts/linux-packages.json) güvenilir Ubuntu amd64 arşivindeki göreli paket yolunu, doğrulanmış `sha256` özetini ve paketin `usr/share/applications` altındaki `desktop` dosya adını ekleyin. L3afpad, LXTask ve GPicView bu yolu kullanır.
+2. Hazırlama ve derleme komutlarını yeniden çalıştırın. Basit `Type=Application` girdilerinde `Exec` alanı tek bir program adı veya `/usr/bin` altında tam yol olabilir. İsteğe bağlı `%f`, `%F`, `%u` ve `%U` alanları dosyasız başlatmada atılır. Komut kabuğu ifadeleri ve ek seçenekler kabul edilmez.
+3. Derleyici ELF64 x86_64 ikilisini, aynı adla eşleşen paylaşım dizinini ve kitaplıklarını ekler. JWM menüsü ve Xfe kısayolu otomatik oluşur. Yeni programı sanal makinede ayrıca açın ve temel işlemlerini sınayın. Yalnızca paketin eklenmesi çalıştığını kanıtlamaz.
+
+Çok parçalı paketler, ek hizmetler, eklentiler, başka dizinlerdeki kaynaklar ve kurulum betiklerine bağımlı programlar ek uyarlama gerektirebilir. Genel amaçlı bir APT kurulumu yapılmaz.
+
+## Sınırlar
+
+Testte QEMU TCG, iki sanal işlemci, 3 GiB RAM ve standart VGA kullanılır. Ağ kartı, fiziksel disk, kişisel Ev imajı, ortak klasör ve ses aygıtı bağlanmaz. GPU hızlandırması kapalıdır. D-Bus ve UPower bulunmadığından günlükte bağlantı hataları görülebilir. Klavye aktarımı temel ASCII, gezinme tuşları ve bazı kısayolları kapsar. Tam uluslararası klavye, pano, HTTPS, akış medyası, günlük kullanım ve uzun süreli kararlılık henüz doğrulanmadı.
 
 ## Önceki paket incelemesi
 

@@ -1,5 +1,13 @@
 # REaOS masaüstü
 
+## Linux uygulamaları
+
+`python3 scripts/run-desktop.py --linux` ile [X.Org oturumunu](BRAVE.md) açın. XTerm içinde `uname -a`, `id` ve `ls /usr/bin` komutlarını deneyin. **REaOS** menüsü veya F1 ile uygulamaları seçin. Alt çubukta çalışan pencerelere geçebilir, başlıktan sürükleyip yeniden boyutlandırabilirsiniz. **Dosyalar** Xfe’yi açar. **Uygulamalar** klasöründe programlar, Ev klasöründe `786143.jpg` kısayolu bulunur.
+
+Xfe içinde **Uygulamalar** klasörüne ve ardından **l3afpad** kısayoluna çift tıklayarak metin düzenleyicisini açın. Brave’i görev çubuğundan açabilirsiniz. Brave’de Ctrl+L adres çubuğunu seçer. Alt+F4 etkin pencereyi kapatır. **REaOS → Kapat** veya F12 ile sanal makineden çıkın. Bu kipte çalışma alanı geçicidir. Aşağıdaki kısayollar ve kalıcı Ev diski standart masaüstüne aittir.
+
+## Standart masaüstü
+
 **v0.0.4** masaüstünde pencere başlığını sürükleyerek pencereyi taşıyın. Sağ alt köşeden boyutlandırın. Başlığa çift tıklamak büyütür veya eski boyuta döndürür. Görev çubuğunda etkin uygulamanın simgesine tıklamak pencereyi küçültür. Sağ uçtaki ince düğme pencereleri gizler veya geri getirir. Saat, sanal makinenin UTC saatidir. Tıklayarak takvimi açabilirsiniz.
 
 Saatin yanındaki **Kalıcı disk** veya **Geçici oturum** düğmesi depolama durumunu gösterir. Buradan Ev klasörünü açabilirsiniz. Kalıcı oturumda **Diske yaz** açık notu kaydeder ve yazma işlemlerinin tamamlanmasını bekler. Çıkmak için Harıbülbül menüsünden **Kapat** düğmesine tıklayıp onaylayın.
@@ -34,7 +42,7 @@ Normal masaüstünde yedinci simgeyi çift tıklayın veya açık pencere yokken
 
 ![Piksel Atölyesi, REaOS üzerinde ayrı bir Linux süreci](results/pixels.png)
 
-Alt şeritte çalışan programın kendi `uname` sonucu, glibc sürümü ve süreç kimliği görünür. Sistem penceresi REaOS kimliğini korur. Ayrı [Brave denemesinde](BRAVE.md) bu simgenin yerini **Brave Linux** alır.
+Alt şeritte çalışan programın kendi `uname` sonucu, glibc sürümü ve süreç kimliği görünür. Sistem penceresi REaOS kimliğini korur.
 
 ## Teknik kapsam
 
@@ -42,4 +50,4 @@ Alt şeritte çalışan programın kendi `uname` sonucu, glibc sürümü ve sür
 
 Sistem penceresinde **Süreçler** gerçek `/proc` verilerini gösterir. Son durumu görmek için **Yenile**'ye basın. Listeler en fazla 128 süreç ve klasör başına 512 öğe gösterir. [Wayland sunucusu](../userspace/desktop/wayland.c) ayrı bir Linux ELF istemcisine özel Unix soketi verir. Sunucu tek pencere, xdg-shell, wl_shm, fare ve sınırlı kısayol desteği sunar. Bellek tamponları memfd üzerinden paylaşılır. Sunucu her kareyi boyut ve satır uzunluğu denetiminden sonra kopyalar ve tamponu serbest bırakır. En büyük istemci karesi 1920 × 1080 pikseldir. Daha geniş ekranda görüntü ölçeklenir.
 
-[Linux istemcisi](../userspace/linux/window.c) UID 1000 ile çalışır. Yalnızca bu süreç ağacı Linux kimliği görür. Yükleyici ve sistem çağrıları REaOS çekirdeğindedir. glibc ve libwayland kullanıcı alanı kitaplıklarıdır. Genel program başlatma, çoklu harici pencereler, tam klavye düzeni, pano, GPU yüzeyleri ve bütün Wayland protokolleri henüz uygulanmadı.
+[Linux istemcisi](../userspace/linux/window.c) UID 1000 ile çalışır. Yalnızca bu süreç ağacı Linux kimliği görür. Yükleyici ve sistem çağrıları REaOS çekirdeğindedir. glibc ve libwayland kullanıcı alanı kitaplıklarıdır. Bu Wayland oturumunda genel program başlatma, çoklu harici pencereler, tam klavye düzeni, pano, GPU yüzeyleri ve bütün Wayland protokolleri henüz uygulanmadı.
