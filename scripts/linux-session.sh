@@ -14,10 +14,13 @@ printf 'root:x:0:\nreaos:x:1000:\n' > "$root/etc/group"
 gcc -O2 -Wall -Wextra -s -DREAOS_X11 userspace/desktop.c userspace/desktop/paint.c userspace/linux/xsession.c \
     -o "$root/bin/desktop" -lX11 -l:libXtst.so.6
 python3 scripts/linux-apps.py "$root"
+# Xfe's packaged defaults reference Firefox. Only Brave is bundled here.
+sed -i 's/firefox,firefox,/brave,brave,/g' "$root/etc/xfe/xferc"
 cat > "$root/usr/bin/brave" <<'LAUNCH'
 #!/bin/sh
 export LD_LIBRARY_PATH=/mnt/lib
-exec /mnt/brave/brave --ozone-platform=x11 --disable-gpu --disable-background-networking --disable-sync --disable-component-update --no-default-browser-check --no-first-run --user-data-dir=/tmp/browser/profile --window-size=950,660 file:///usr/share/reaos/786143.jpg
+if [ "$#" -eq 0 ]; then set -- file:///usr/share/reaos/786143.jpg; fi
+exec /mnt/brave/brave --ozone-platform=x11 --disable-gpu --disable-background-networking --disable-sync --disable-component-update --no-default-browser-check --no-first-run --user-data-dir=/tmp/browser/profile --window-size=950,660 "$@"
 LAUNCH
 chmod 755 "$root/usr/bin/brave"
 cat > "$root/usr/bin/terminal" <<'LAUNCH'

@@ -81,6 +81,10 @@ static void do_poweroff(void)
  * synced before and after. Only system calls: this runs in a signal handler. */
 static void shut_down(int cmd, const char *what)
 {
+    /* A second signal during teardown must not turn poweroff into reboot. */
+    static volatile sig_atomic_t shutting_down;
+    if (shutting_down) return;
+    shutting_down = 1;
     static const char m1[] = "\ninit: ";
     if (write(2, m1, sizeof m1 - 1) < 0) { }
     if (write(2, what, strlen(what)) < 0) { }

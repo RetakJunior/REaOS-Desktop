@@ -23,13 +23,14 @@ if (( $# )); then
         exit 2
     fi
     compile+=(--ro-bind "$(realpath "$deb")" /input/brave.deb --ro-bind /etc/X11/rgb.txt /etc/X11/rgb.txt)
-    for pkg in xvfb jwm xterm x11-apps x11-utils xbitmaps xfonts-75dpi xfe xfe-themes libfox-1.6-0; do
+    packages=$(python3 scripts/linux-apps.py --package-names)
+    while read -r pkg; do
         [[ -f out/x11/$pkg.deb && ! -L out/x11/$pkg.deb ]] || {
             echo "Missing $pkg. Run python3 scripts/linux-apps.py --download" >&2
             exit 1
         }
         compile+=(--ro-bind "$PWD/out/x11/$pkg.deb" "/input/linux/$pkg.deb")
-    done
+    done <<< "$packages"
     check_args+=(--linux)
 fi
 share=/usr/share

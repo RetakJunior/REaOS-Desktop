@@ -1,0 +1,44 @@
+{
+  "pool/universe/x/xfe/xfe_2.1.1-1_amd64.deb": {
+    "sha256": "8c14d758ada1e5adbd75cfc8c578be254252a7afc54862bdfe7f3cc55ba2ae52"
+  },
+  "pool/universe/x/xfe/xfe-themes_2.1.1-1_all.deb": {
+    "sha256": "6bef17a25329ef9ea306e6ca617d9ff058c408659a53168f0ba91ad7ac9b87ae"
+  },
+  "pool/universe/f/fox1.6/libfox-1.6-0_1.6.57-1build6_amd64.deb": {
+    "sha256": "182a707daf1e2d3452b2a9c66c31628c16d136083208b3869f11e0cd2e8a209b"
+  },
+  "pool/universe/x/xbitmaps/xbitmaps_1.1.1-2.2build1_all.deb": {
+    "sha256": "672d1aa56dcb8aedb9baa2e5d35b68a0eaf70763d4bd890020d0dd0c6497be42"
+  },
+  "pool/universe/x/xfonts-75dpi/xfonts-75dpi_1.0.5build1_all.deb": {
+    "sha256": "ab75b8d058b35b3c850c6945e599969fd53023bd7cf0c83e0a359edf52c7f324"
+  },
+  "pool/universe/x/xorg-server/xvfb_21.1.22-1ubuntu1.3_amd64.deb": {
+    "sha256": "e46d389ef552dfd557df22a49a1071fef2ab499951633e9857ebb763d7ae7d24"
+  },
+  "pool/universe/x/xterm/xterm_407-1ubuntu1_amd64.deb": {
+    "sha256": "152cef8061050bb3428e3078208bc94187b57a6885a851094c26ad77e9db9169"
+  },
+  "pool/universe/j/jwm/jwm_2.4.6-2build1_amd64.deb": {
+    "sha256": "a2dcfa49afb99006a6c5c6caae449215ae1bbeba9755a5996871fb63bd74f135"
+  },
+  "pool/universe/x/x11-apps/x11-apps_7.7+11build4_amd64.deb": {
+    "sha256": "f22231c5b84e61bf571bce721d91845ca2b3b92212d72aba0ba5aeac09d57422"
+  },
+  "pool/main/x/x11-utils/x11-utils_7.7+7build1_amd64.deb": {
+    "sha256": "3a0c0837b22aaa643a2e1d6eb509c0e3e2732b16c5eecd1b18d0885aaa17f973"
+  },
+  "pool/universe/l/l3afpad/l3afpad_0.8.18.1.11-4build3_amd64.deb": {
+    "sha256": "13b148473aef539458bd3ff195fbe41e3f9fb83951b36717f2f09eedcb64cb63",
+    "desktop": "l3afpad.desktop"
+  },
+  "pool/universe/l/lxtask/lxtask_0.1.12-1build1_amd64.deb": {
+    "sha256": "ae3d9201c0fa1dd5c1729ab27b8f275a5119dad8bbc2e48786594d32ecca7a41",
+    "desktop": "lxtask.desktop"
+  },
+  "pool/universe/g/gpicview/gpicview_0.3.1-1build1_amd64.deb": {
+    "sha256": "5a567a17361d22e81e99e668ce8bc575db0f5686ce227b8e19f05871ceba8ab2",
+    "desktop": "gpicview.desktop"
+  }
+}
