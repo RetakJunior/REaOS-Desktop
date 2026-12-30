@@ -5,13 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifdef REAOS_BRAVE_LAB
-#define LINUX_TITLE "Brave Linux"
-#define LINUX_EXEC "/usr/bin/brave-lab"
-#else
 #define LINUX_TITLE "Piksel Atölyesi"
 #define LINUX_EXEC "/usr/bin/pixels"
-#endif
 
 enum { FILES, TERM, NOTES, CALC, PREFS, SYSTEM, LINUX_APP, APPS, ORCHID = APPS };
 enum { SMALL, NORMAL, BOLD, LARGE };
@@ -26,7 +21,7 @@ enum Action {
     STORAGE, BROWSE_HOME, FLUSH_HOME, POWER, CONFIRM_POWER, RENAME_FILE, COPY_FILE, PASTE_FILE
 };
 enum {
-    UP=256, DOWN, LEFT, RIGHT, HOME, END, DEL, PGUP, PGDOWN, MENU, SWITCH, QUIT, F2
+    UP=256, DOWN, LEFT, RIGHT, HOME, END, DEL, PGUP, PGDOWN, MENU, SWITCH, QUIT, F2, F12
 };
 typedef struct { int x, y, w, h; } Box;
 typedef struct { Box box, restore; bool open, hidden, full; } Window;

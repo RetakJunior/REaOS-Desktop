@@ -18,6 +18,7 @@ bash scripts/linux-runtime.sh "$root" "$iso"
 for cmd in init sh uname test_mmapshared test_compatfs; do
     "${LIVE_CC:-musl-gcc}" -static -Os -s -Wall "userspace/$cmd.c" -o "$root/bin/$cmd"
 done
+if [[ -d /input/linux ]]; then bash scripts/linux-session.sh "$root"; fi
 touch "$root/etc/reaos-live"
 sh scripts/os-release.sh > "$root/etc/os-release"
 cp LICENSE NOTICE "$iso/"

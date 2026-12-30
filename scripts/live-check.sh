@@ -17,12 +17,20 @@ compile=(--ro-bind /usr /usr --ro-bind /etc/mke2fs.conf /etc/mke2fs.conf --symli
 testvm=(--ro-bind /usr/sbin/e2fsck /usr/sbin/e2fsck --ro-bind /usr/bin /usr/bin --ro-bind /usr/lib /usr/lib --ro-bind /usr/lib64 /usr/lib64)
 check_args=()
 if (( $# )); then
-    if [[ $# != 2 || $1 != --brave || ! -f $2 || -L $2 ]]; then
-        echo "Usage: bash scripts/live-check.sh [--brave path/to/brave-browser_1.101.68_amd64.deb]" >&2
+    deb=${2:-out/brave-test/brave.deb}
+    if [[ $# -gt 2 || ( $1 != --linux && $1 != --brave ) || ! -f $deb || -L $deb || -L out/x11 ]]; then
+        echo "Run python3 scripts/linux-apps.py --download then bash scripts/live-check.sh --linux" >&2
         exit 2
     fi
-    compile+=(--ro-bind "$(realpath "$2")" /input/brave.deb)
-    check_args+=(--brave)
+    compile+=(--ro-bind "$(realpath "$deb")" /input/brave.deb --ro-bind /etc/X11/rgb.txt /etc/X11/rgb.txt)
+    for pkg in xvfb jwm xterm x11-apps x11-utils xbitmaps xfonts-75dpi xfe xfe-themes libfox-1.6-0; do
+        [[ -f out/x11/$pkg.deb && ! -L out/x11/$pkg.deb ]] || {
+            echo "Missing $pkg. Run python3 scripts/linux-apps.py --download" >&2
+            exit 1
+        }
+        compile+=(--ro-bind "$PWD/out/x11/$pkg.deb" "/input/linux/$pkg.deb")
+    done
+    check_args+=(--linux)
 fi
 share=/usr/share
 if [[ -n ${REAOS_TOOLCHAIN:-} ]]; then
@@ -49,8 +57,8 @@ bwrap "${common[@]}" "${testvm[@]}" --ro-bind "$PWD/tests/desktop_boot.py" /work
     --bind "$result" /artifacts python3 /work/boot.py /artifacts/REaOS.iso "${check_args[@]}"
 (cd "$result" && sha256sum -c SHA256SUMS)
 if (( ${#check_args[@]} )); then
-    printf '%s\n' "$rev" > "$result/brave-validated"
-    echo "REaOS: python3 scripts/run-desktop.py --brave"
+    printf '%s\n' "$rev" > "$result/linux-validated"
+    echo "REaOS: python3 scripts/run-desktop.py --linux"
 else
     printf '%s\n' "$rev" > "$result/validated"
     echo "REaOS: python3 scripts/run-desktop.py"

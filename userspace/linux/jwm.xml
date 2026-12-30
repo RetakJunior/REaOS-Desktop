@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<JWM>
+  <Desktops width="1" height="1"><Background type="scale">/usr/share/reaos/786143.jpg</Background></Desktops>
+  <RootMenu onroot="123">
+    <Program label="XTerm - Bash">terminal</Program>
+    <Program label="Xfe - Dosyalar">xfe</Program>
+    <Program label="Xfi - Resimler">xfi /usr/share/reaos/786143.jpg</Program>
+    <Program label="Xfw - Yazı">xfw</Program>
+    <Program label="Brave">brave</Program>
+    <Program label="XEdit">xedit</Program>
+    <Program label="XCalc">xcalc</Program>
+    <Program label="XClock">xclock</Program>
+    <Program label="XEyes">xeyes</Program>
+    <Program label="XMag">xmag</Program>
+    <Separator/><Exit label="Kapat" confirm="true"/>
+  </RootMenu>
+  <Tray x="0" y="-1" height="46">
+    <TrayButton icon="/usr/share/reaos/xaribulbul.png" label=" REaOS " width="120">root:1</TrayButton>
+    <Spacer width="20"/>
+    <TrayButton label=" Brave " width="98">exec:brave</TrayButton>
+    <Spacer width="20"/>
+    <TrayButton label=" Terminal " width="108">exec:terminal</TrayButton>
+    <Spacer width="20"/>
+    <TrayButton label=" Dosyalar ">exec:xfe</TrayButton>
+    <Spacer width="20"/>
+    <TrayButton label=" XEdit " width="85">exec:xedit</TrayButton>
+    <Spacer width="20"/>
+    <TrayButton label=" XCalc " width="85">exec:xcalc</TrayButton>
+    <Spacer width="20"/>
+    <TaskList maxwidth="230"/>
+    <Clock format=" %H:%M "><Button mask="1">exec:xclock</Button></Clock>
+  </Tray>
+  <WindowStyle decorations="flat">
+    <Font>DejaVu Sans-11:bold</Font><Width>3</Width><Height>32</Height><Corner>5</Corner>
+    <Foreground>#dce9ff</Foreground><Background>#354662</Background>
+    <Active><Foreground>#ffffff</Foreground><Background>#114f8b</Background></Active>
+  </WindowStyle>
+  <TrayStyle decorations="flat"><Font>DejaVu Sans-11</Font><Background>#10213c</Background><Foreground>#ffffff</Foreground></TrayStyle>
+  <MenuStyle decorations="flat">
+    <Font>DejaVu Sans-12</Font><Background>#10213c</Background><Foreground>#ffffff</Foreground>
+    <Active><Foreground>#ffffff</Foreground><Background>#1461a9</Background></Active>
+  </MenuStyle>
+  <FocusModel>click</FocusModel>
+  <Key mask="A" key="Tab">nextstacked</Key>
+  <Key mask="A" key="F4">close</Key>
+  <Key key="F1">root:1</Key>
+  <StartupCommand>terminal</StartupCommand>
+</JWM>

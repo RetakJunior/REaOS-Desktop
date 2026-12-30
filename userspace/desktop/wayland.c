@@ -305,9 +305,6 @@ void way_stop(void)
             wl_display_flush_clients(way.display);
         }
         int attempts=10;
-#ifdef REAOS_BRAVE_LAB
-        if (way.top) attempts=1400;  /* Browser.close drains outstanding processes. */
-#endif
         while (attempts-- && !waitpid(way.pid,NULL,WNOHANG)) usleep(5000);
         if (!waitpid(way.pid,NULL,WNOHANG)) {
             kill(way.pid,SIGKILL);
@@ -323,44 +320,10 @@ void way_stop(void)
     memset(&way,0,sizeof way);
 }
 
-#ifdef REAOS_BRAVE_LAB
-#include <sys/utsname.h>
-#include <sys/ioctl.h>
-#include <sys/mount.h>
-#include <sys/stat.h>
-
-/* This code is only compiled into the offline browser test ISO. Never
- * use a user profile or accept a writable disk for the test runtime. */
-static int prepare_lab(void)
-{
-    struct utsname info;
-    if (uname(&info) || strcmp(info.sysname,"REaOS") || access("/etc/reaos-live",F_OK)) {
-        errno=EPERM;
-        return -1;
-    }
-    if (!access("/mnt/brave/brave",X_OK)) return 0;
-    char header[2048];
-    int ro=0, fd=open("/dev/vda",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if (fd<0) return -1;
-    bool match=!ioctl(fd,0x125e,&ro) && ro &&
-        read(fd,header,sizeof header)==sizeof header &&
-        !memcmp(header+1024+120,"REAOS_BRAVE",12);
-    close(fd);
-    if (!match) { errno=EINVAL; return -1; }
-    if (mkdir("/tmp/browser",0700) || chown("/tmp/browser",1000,1000) ||
-        mount("/dev/vda","/mnt","ext2",MS_RDONLY|MS_NODEV|MS_NOSUID,NULL)) return -1;
-    puts("brave: read-only test mounted");
-    fflush(stdout);
-    return 0;
-}
-#endif
 
 void way_open(void)
 {
     int pair[2];
-#ifdef REAOS_BRAVE_LAB
-    if (prepare_lab()) goto failed;
-#endif
     way.display=wl_display_create();
     wl_list_init(&way.callbacks);
     const struct wl_interface *types[]={&wl_compositor_interface,&xdg_wm_base_interface,&wl_seat_interface};
@@ -424,9 +387,5 @@ void way_draw(Box b)
         rect(b,NAVY);
         icon(LINUX_APP,b.x+b.w/2-24,b.y+b.h/2-65,48);
         center(b,BOLD,WHITE,LINUX_TITLE " açılıyor...");
-#ifdef REAOS_BRAVE_LAB
-        b.y+=32;
-        center(b,SMALL,MINT,"Çevrimdışı test sayfası hazırlanıyor. İlk açılış zaman alabilir.");
-#endif
     }
 }

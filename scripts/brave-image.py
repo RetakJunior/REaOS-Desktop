@@ -3,28 +3,12 @@
 import hashlib
 import os
 from pathlib import Path
-import re
-import shutil
+from linux_elf import dependencies
 import subprocess
 import tempfile
 
 DEB = Path("/input/brave.deb")
 SHA256 = "b42cd44a50005c4bae9779ce6376051336722da3de0672fb5260d9c472a0cb25"
-LIB = Path("/usr/lib/x86_64-linux-gnu")
-
-
-def dependencies(libs, entries):
-    # Resolve ELF DT_NEEDED statically. Never use ldd on the browser.
-    libs.mkdir()
-    queue = list(entries)
-    for entry in queue:
-        dynamic = subprocess.check_output(["readelf", "-dW", entry], text=True)
-        for name in re.findall(r"\(NEEDED\).*?\[([^]/]+)\]", dynamic):
-            if (libs / name).exists():
-                continue
-            shutil.copy(LIB / name, libs / name)
-            queue.append(libs / name)
-    print(f"Brave 1.101.68 + {len(list(libs.iterdir()))} libraries", flush=True)
 
 
 def build():
@@ -43,6 +27,7 @@ def build():
         (temp / "pkg/opt/brave.com/brave").rename(app)
         (app / "chrome-sandbox").chmod(0o755)
         dependencies(tree / "lib", [app / "brave", app / "chrome_crashpad_handler"])
+        print(f"Brave 1.101.68 + {len(list((tree / 'lib').iterdir()))} libraries", flush=True)
         with Path("/artifacts/brave.img").open("xb+") as f:
             f.truncate(640 * 1024 * 1024)
             subprocess.run([

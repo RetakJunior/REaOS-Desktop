@@ -16,12 +16,12 @@ def run(iso, firmware, phase, disk=None):
     serial = folder / "boot.log"
     command = [
         "qemu-system-x86_64", "-no-user-config", "-nodefaults", "-no-reboot",
-        "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "3072" if phase=="brave" else "1024", "-smp", "2",
+        "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "3072" if phase == "linux" else "1024", "-smp", "2",
         "-nic", "none", "-display", "none", "-vga", "std", "-boot", "d",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-serial", "file:boot.log", "-monitor", "stdio", "-cdrom", str(iso),
     ]
-    if phase == "brave":
+    if phase == "linux":
         image = iso.parent / "brave.img"
         if not image.is_file() or image.is_symlink() or disk is not None:
             raise ValueError("Dedicated read-only Brave volume required")
@@ -133,31 +133,55 @@ def run(iso, firmware, phase, disk=None):
             attached = phase in ("write", "restore")
             assert ("REaOS home: persistent" if attached else "REaOS home: ram") in ready
             assert ("storage=disk" if attached else "storage=ram") in ready
-            if phase == "brave":
-                click(65, 625, twice=True)
-                expect("brave: read-only test mounted")
-                expect("desktop: open Brave Linux")
-                expect("Brave Browser 159.1.101.68", 60)
-                expect("brave: version exit=0 uid=1000")
-                expect("wayland: frame 656x445", 175)
-                first = capture("brave")
-                # Sample the actual QEMU framebuffer separately from the DOM result.
-                at = (410*w+664)*3
-                assert first[at:at+3] == bytes.fromhex("ffbd83"), "missing Calculate button"
-                for name, value, color in (("answer", "42", "62eac8"), ("reset", "?", "ffbd83")):
-                    click(720, 416)
-                    expect("brave: Input.dispatchMouseEvent")
-                    expect("brave: Input.dispatchMouseEvent")
-                    expect("7 = "+value+'"', 30)
-                    expect("brave: PNG 656x445", 30)
-                    move(966, 600)
-                    screen = capture(name)
-                    assert screen[at:at+3] == bytes.fromhex(color), name
-                press("ctrl-w")
-                expect("brave: page exit=0 signal=0", 25)
-                expect("desktop: close Brave Linux")
-                poweroff()
-                print("Brave Linux offline click + reset PASS", flush=True)
+            if phase == "linux":
+                assert "X11 ready: The X.Org Foundation" in ready and (w, h) == (1280, 800)
+                expect("X11 focus: XTerm", 40)
+                time.sleep(2.5)
+                click(206, 200)
+                for line in ("uname -a", "id", "ls /usr/bin"):
+                    keys(line + "\n")
+                    time.sleep(1)
+                assert capture("xterm").count(bytes.fromhex("bdece2")) > 850, "no terminal output"
+                for x, app, name in ((454, "XCalc", "xcalc"), (397, "Xedit", "xedit"), (312, "Xfe", "xfe")):
+                    click(x, 776)
+                    expect("X11 focus: " + app, 25)
+                    time.sleep(1.5)
+                    if name == "xedit":
+                        click(180, 275)
+                        keys("reaos linux")
+                    capture(name)
+                print("XTerm, XCalc, Xedit, Xfe PASS", flush=True)
+
+                # Sample the guest display through QEMU, independently of X11.
+                # Check for the blue JPEG, then dark text on the white version page.
+                def wait_page(name, timeout):
+                    end = time.monotonic() + timeout
+                    while time.monotonic() < end:
+                        time.sleep(2)
+                        frame = capture(name)
+                        area = b"".join(frame[(y*w+140)*3:(y*w+850)*3] for y in range(220, 620))
+                        pixels = zip(area[::3], area[1::3], area[2::3])
+                        if name == "brave":
+                            if sum(r < 100 and g > 110 and b > 170 for r, g, b in pixels) > 75000:
+                                return
+                        elif area.count(b"\xff\xff\xff") > 190000 and sum(max(p) < 120 for p in pixels) > 6000:
+                            return
+                    raise TimeoutError(f"Missing {name} page, see {folder}")
+
+                click(142, 776)
+                expect("X11 focus: Brave", 100)
+                wait_page("brave", 55)
+                press("ctrl-l", 1)
+                keys("brave")
+                press("shift-semicolon")
+                keys("//version\n")
+                wait_page("brave-version", 45)
+                press("alt-f4", 1)
+                press("f12")
+                assert vm.wait(timeout=20) == 0
+                log = serial.read_text(errors="replace")
+                assert "init: poweroff" in log and "PANIC" not in log, log[-500:]
+                print("Brave Linux X11: local JPEG + address bar navigation PASS", flush=True)
                 return
             if phase in ("foreign", "invalid", "ram"):
                 if phase != "ram":
@@ -387,13 +411,13 @@ def run(iso, firmware, phase, disk=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("iso", type=Path)
-    p.add_argument("--brave", action="store_true")
+    p.add_argument("--linux", "--brave", action="store_true")
     args = p.parse_args()
     if os.geteuid() == 0 or args.iso.is_symlink() or not args.iso.is_file():
         p.error("unprivileged user and regular ISO file required")
     iso = args.iso.resolve()
-    if args.brave:
-        run(iso, "bios", "brave")
+    if args.linux:
+        run(iso, "bios", "linux")
         raise SystemExit(0)
     seed = iso.parent / "REaOS-home.img"
     if not seed.is_file() or seed.is_symlink():

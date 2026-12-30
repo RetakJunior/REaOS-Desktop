@@ -31,7 +31,7 @@ static void keyboard(unsigned char c)
     static const struct { const char *seq; int code; } keys[] = {
         {"[A",UP}, {"[B",DOWN}, {"[C",RIGHT}, {"[D",LEFT}, {"[H",HOME}, {"[F",END},
         {"[3~",DEL}, {"[5~",PGUP}, {"[6~",PGDOWN}, {"[57444u",MENU}, {"OP",MENU}, {"OQ",F2},
-        {"[1;3S",QUIT}, {"[24~",17}, {"\t",SWITCH}
+        {"[1;3S",QUIT}, {"[24~",F12}, {"\t",SWITCH}
     };
     if (pending) {
         escape[pending-1] = c;
@@ -52,7 +52,13 @@ static void keyboard(unsigned char c)
 
 static void session(int mouse)
 {
+#ifdef REAOS_X11
+    extern bool xsession_start(void);
+    extern void xsession_stop(void);
+    if (!xsession_start()) return;
+#else
     load_preferences();
+#endif
     mx = width/2;
     my = height/2;
     render();
@@ -61,8 +67,13 @@ static void session(int mouse)
     printf("REaOS desktop ready %dx%dx%d mouse=%d\n",width,height,depth,mouse>=0);
     fflush(stdout);
     while (running()) {
+#ifdef REAOS_X11
+        struct pollfd fds[] = {{0,POLLIN,0},{mouse,POLLIN,0}};
+        if (poll(fds,2,60)<0 && errno!=EINTR) break;
+#else
         struct pollfd fds[] = {{0,POLLIN,0},{mouse,POLLIN,0},{term_fd(),POLLIN,0},{way_fd(),POLLIN,0}};
         if (poll(fds,4,way_fd()>=0 ? 25 : pending ? 70 : 250)<0 && errno!=EINTR) break;
+#endif
         int ox=mx, oy=my;
         if (pending && millis()>=deadline) {
             if (pending==1) key_event(27);
@@ -88,15 +99,21 @@ static void session(int mouse)
                 pointer_event(buf[i]&7);
             }
         }
+#ifndef REAOS_X11
         if (fds[2].revents && fds[2].fd==term_fd()) term_read();
         way_process();
+#endif
         desktop_tick();
         if (dirty) render();
         if (dirty || mx!=ox || my!=oy) present(dirty);
         dirty=false;
     }
+#ifdef REAOS_X11
+    xsession_stop();
+#else
     way_stop();
     term_stop();
+#endif
 }
 
 int main(void)

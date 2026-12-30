@@ -476,7 +476,7 @@ void key_event(int code)
         if (code==27) popup=NONE;
         return;
     }
-    if (code==17) { leave(); return; }
+    if (code==17 || code==F12) { leave(); return; }
     if (code==MENU) { toggle_menu(); return; }
     if (code==27) {
         if (!popup && (id==NOTES || id==FILES)) doc_key(id,code);

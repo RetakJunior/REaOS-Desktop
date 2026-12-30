@@ -36,11 +36,11 @@ def validate_image(path):
 
 
 def find_build(path, brave=False):
-    stamp = "brave-validated" if brave else "validated"
+    stamp = "linux-validated" if brave else "validated"
     if path is None:
         candidates = [p for p in OUT.glob("live-*")
                       if not p.is_symlink() and (p / stamp).is_file()]
-        require(candidates, "Önce bash scripts/live-check.sh --brave paket.deb ile denemeyi derleyin."
+        require(candidates, "Önce bash scripts/live-check.sh --linux ile denemeyi derleyin."
                 if brave else "Önce bash scripts/live-check.sh ile bir sürüm derleyin.")
         path = max(candidates, key=lambda p: (p / stamp).stat().st_mtime)
     path = path.absolute()
@@ -151,7 +151,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("build", type=Path, nargs="?")
     p.add_argument("--check", action="store_true", help="use dummy SDL and a disposable copy")
-    p.add_argument("--brave", action="store_true", help="isolated offline Brave experiment, no home disk")
+    p.add_argument("--linux", "--brave", dest="brave", action="store_true", help="X.Org and Linux applications, no home disk")
     args = p.parse_args()
     require(os.geteuid() != 0 and not OUT.is_symlink(), "Normal kullanıcı ve yerel out dizini gerekli.")
     os.umask(0o077)
